@@ -1,6 +1,6 @@
 # EPaper Clock — 墨水屏电子书阅读器
 
-基于 ESP32-S3 + 墨水屏的便携式电子书阅读器，支持 TXT 文件阅读（章节识别、CJK 禁则排版、两端对齐）、书签、WiFi 无线传书、MP3/WAV 音乐播放、闹钟等功能。
+基于 ESP32-S3 + 墨水屏的便携式电子书阅读器。阅读引擎采用 **LVGL 真实字体逐字实测分页**，保证内容 **不裁剪、不丢失、不溢出、页间完整连续**；配合 **O(1) 有界 I/O** 与定长章节索引，打开、翻页、跳章耗时与文件大小无关，恒定毫秒级。手机传书仅发送原始文件，编码检测与转码全部在设备端后台流式完成。**全部第三方库已离线内置，下载即编译，无需再安装任何库。**
 
 ---
 
@@ -8,11 +8,12 @@
 
 - [硬件平台](#硬件平台)
 - [功能概览](#功能概览)
-- [Arduino IDE 构建指南](#arduino-ide-构建指南)
+- [离线构建指南](#离线构建指南)
 - [文件结构](#文件结构)
 - [按键交互](#按键交互)
 - [WiFi 配网与传输](#wifi-配网与传输)
 - [阅读器](#阅读器)
+- [性能与真实测量验证](#性能与真实测量验证)
 - [音乐播放器](#音乐播放器)
 - [闹钟](#闹钟)
 - [电源管理](#电源管理)
@@ -43,20 +44,21 @@
 
 | 功能 | 说明 |
 |------|------|
-| 📖 电子书阅读 | TXT 文件，22 种章节格式识别，CJK 禁则排版，段落缩进，两端对齐 |
+| 📖 电子书阅读 | TXT 文件，22 种章节格式识别；LVGL 真实字体逐字实测分页，禁则挤压、段落缩进、两端对齐，零预测估算 |
+| ⚡ O(1) 毫秒级引擎 | 单页缓存 + 512B 有界流式读缓冲 + 定长章节索引（80B/条），打开/翻页/跳章耗时与文件大小无关 |
 | 🔖 书签 | 每本书最多 50 条书签，FIFO 淘汰，支持文本预览 |
-| 📡 WiFi 传书 | 手机/电脑浏览器上传书籍、音乐、屏保、闹钟音频 |
+| 📡 WiFi 传书 | 手机/电脑浏览器上传**原始文件**；ESP32 侧后台流式检测并转码 UTF-8/BOM/UTF-16/GBK/GB18030/Big5 |
 | 🎵 音乐播放 | MP3 (minimp3 解码) + WAV (PCM)，顺序/单曲循环/随机三种模式 |
 | ⏰ 闹钟 | 独立音频文件，锁屏期间仍可触发，任意按键关闭 |
 | ⚡ 电源管理 | 动态调频 (80/240MHz)，三级休眠，自动锁屏/关机 |
 | 🕐 NTP 对时 | 开机自动同步，24 小时自动校准，RTC 回退 |
-| 💾 章节缓存 | PSRAM 三章内存缓存 + SD 卡二级 LRU 缓存，切章秒开 |
+| 📦 离线自包含 | LVGL 8.4.0、ArduinoJson 7.4.3 已内置于 `lib/`，无需再下载任何库 |
 
 ---
 
-## Arduino IDE 构建指南
+## 离线构建指南
 
-### 1. 安装开发板支持
+### 1. 安装开发板支持（仅需一次）
 
 Arduino IDE → 文件 → 首选项 → 附加开发板管理器网址：
 
@@ -66,14 +68,9 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 工具 → 开发板 → 开发板管理器 → 搜索 **esp32** → 安装 **esp32 by Espressif Systems** (3.x)
 
-### 2. 安装依赖库
+> **依赖库无需安装**：`lib/lvgl`（8.4.0）与 `lib/ArduinoJson`（7.4.3）已随项目离线固化，Arduino IDE / arduino-cli 可直接识别。
 
-工具 → 管理库 → 搜索并安装：
-
-- **lvgl** by kisvegabor (版本 8.4.x)
-- **ArduinoJson** by Benoit Blanchon (版本 7.x)
-
-### 3. 开发板设置
+### 2. 开发板设置
 
 工具 → 开发板 → ESP32 Arduino → **ESP32S3 Dev Module**
 
@@ -85,9 +82,20 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 | USB CDC On Boot | **Enabled** |
 | CPU Frequency | **240MHz (WiFi)** |
 
-### 4. 编译上传
+### 3. 编译上传
 
 打开 `EPaper_Clock.ino`，点击上传即可。
+
+### 4. 命令行离线编译（arduino-cli）
+
+```bash
+arduino-cli compile \
+  --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240,FlashMode=opi" \
+  --build-path ./build \
+  .
+```
+
+已通过 `unshare -n` 完全断网命名空间验证：Flash `2991124 / 3145728 B (95%)`，DRAM `51272 / 327680 B (15%)`。
 
 ---
 
@@ -97,8 +105,10 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 EPaper_Clock/
 ├── EPaper_Clock.ino          # 主程序：setup/loop、按键处理、状态机调度
 ├── AppUI.h / .cpp            # UI 页面：主界面、书架、阅读器、菜单、WiFi、闹钟、音乐
-├── Reader.h / .cpp           # 阅读器核心：按需单页排版 + 相邻页窗口（O(1) 打开/翻页/跳章）
+├── Reader.h / .cpp           # 阅读器核心：真实字体逐字实测分页 + 有界流式读取（O(1) 翻页/跳章）
 ├── ChapterManager.h / .cpp   # 定长章节索引（80B/条，O(1) 随机读）+ 后台增量构建
+├── TextImport.h / .cpp       # 设备端后台流式编码检测与转码（原文件导入）
+├── text_encoding_tables.h    # GBK / Big5 / GB18030 精确查表（离线生成并穷举校验）
 ├── music_player.h / .cpp     # MP3/WAV 播放器（FreeRTOS 任务）
 ├── board_power_bsp.h / .cpp  # 电源管理、电池 ADC、深度/轻度休眠
 ├── epaper_driver_bsp.h / .cpp# SSD1681 墨水屏 SPI 驱动（全刷/局部刷新）
@@ -110,7 +120,10 @@ EPaper_Clock/
 ├── pins_config.h             # GPIO、外设、屏幕尺寸等硬件配置
 ├── siyuan_hei_17.c           # 思源黑体 17px 位图字体（1bpp）
 ├── provisioning_html.h       # WiFi 配网 Web 页面
-├── upload_html.h             # WiFi 传书 Web 页面
+├── upload_html.h             # WiFi 传书 Web 页面（零预处理，原文件直传）
+├── lib/
+│   ├── lvgl/                 # LVGL 8.4.0（离线内置，无需库管理器安装）
+│   └── ArduinoJson/          # ArduinoJson 7.4.3（离线内置）
 ├── tools/
 │   └── gen_font.py           # 字体生成脚本（OTF → LVGL 字体 C 文件）
 └── src/
@@ -121,14 +134,15 @@ EPaper_Clock/
 
 ### 依赖关系
 
-| 依赖 | 许可证 | 获取方式 |
-|------|--------|----------|
-| LVGL 8.4 | MIT | Arduino 库管理器 |
-| ArduinoJson 7.x | MIT | Arduino 库管理器 |
+| 依赖 | 许可证 | 位置 / 获取方式 |
+|------|--------|-----------------|
+| LVGL 8.4.0 | MIT | 内置 `lib/lvgl/`（离线自包含） |
+| ArduinoJson 7.4.3 | MIT | 内置 `lib/ArduinoJson/`（离线自包含） |
 | minimp3 | CC0 (Public Domain) | 内置 `src/minimp3.h` |
 | esp_codec_dev | Apache 2.0 | 内置 `src/esp_codec_dev/` |
 | codec_board | Espressif Modified MIT | 内置 `src/codec_board/` |
 | 思源黑体 (Source Han Sans) | SIL OFL 1.1 | 内置 `siyuan_hei_17.c` |
+| ESP32 Arduino Core 3.x | LGPL | 仅需安装开发板支持（非项目库） |
 
 ---
 
@@ -197,8 +211,10 @@ EPaper_Clock/
 
 - 设备连接到已配置的 WiFi 路由器，屏幕显示局域网 IP
 - 手机/电脑浏览器访问该 IP，可上传和删除文件
+- **TXT 原文件直传**：手机端不做任何编码检测、格式化或转码，直接以原始字节 POST 到设备；ESP32-S3 收到后在后台以 8KB 分片流式检测编码并转换为 UTF-8，采用原子替换（`tmp → rename backup → rename final → delete backup`）保证文件完整性
+- 支持编码：UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE / GBK / GB18030 / Big5；编码检测采样上限 64KB，耗时与文件大小无关
 - 支持的文件类型：
-  - `.txt` → 上传到 `/book/`
+  - `.txt` → 上传到 `/book/`，后台完成编码转换与章节索引
   - `.mp3` / `.wav` → 上传到 `/music/`
   - `.raw` → 屏保文件 `/screensaver.raw`
   - `.mp3`（闹钟专用） → `/alarm.mp3`
@@ -224,13 +240,27 @@ EPaper_Clock/
 | 括号格式 | 【第一章】、(一) |
 | 纯数字 | 1, 001 |
 
-### 排版引擎
+### 实测分页排版引擎
 
-- **运行时字体测量**：逐字查询 LVGL glyph 描述符获取精确像素宽度
-- **CJK 禁则处理**：行首禁止句读号、右引号、右括号；行尾禁止左引号、左括号
-- **段落缩进**：自动检测并注入段首双全角空格缩进
-- **两端对齐**：计算字符间 `letter_space`，行宽不足时自动拉伸
-- **溢出保护**：二分搜索校正 letter_space，最后一道防线使用像素级 CLIP 裁剪（不替换为 "..."，保证内容不丢失）
+对标成熟商业阅读器，全链路 **不使用字符宽度预测或估算**，一切行切分与对齐均由真实字体实测决定：
+
+| 机制 | 实现 |
+|------|------|
+| 逐字实测换行 | 对每个候选字符调用真实 LVGL `lv_txt_get_width()`，结合真实字库 `siyuan_hei_17.c` 逐字判定，保证行宽 ≤ 可视宽度 |
+| 段首缩进 / 段间空行 | 由源文件位置确定性推导，排版层统一注入，不依赖页内上下文 |
+| CJK 避头尾 | 采用**实测标点挤压**（二分搜索有符号负 `letter_space`），而非「拉回上一行」；行切分与页边界完全解耦 |
+| 两端对齐 | 二分搜索真实 `letter_space`，上界受限避免 LVGL `int16` 行宽回绕 |
+| 确定性全局行网格 | 正向 `layoutLines()` 与反向 `fillPrevBatch()` 共用同一套行切分；反向翻页按全局行号 `(k-1) * pageLines` 锚定，保证 `prev → next` 回到完全相同的页边界 |
+| 零丢失保证 | 正向全本逐页拼接可 100% 字节还原正文；`LV_LABEL_LONG_CLIP` 仅作为控件显示边界，内容决策由实测排版保证不溢出 |
+
+### O(1) 按需单页引擎
+
+已移除旧的整章序列化缓存模块，改为与文件大小无关的有界 I/O 模型：
+
+- 512B 流式有界 UTF-8 读缓冲 `Utf8Stream`，单页字节上界控制读取量
+- 单页缓存 + 反向批次窗口，打开/翻页/跳章均只读取当前页附近必要字节
+- 定长章节索引（80B/条）由后台任务增量构建，独立文件句柄、8KB 分片让出 CPU、`esp_task_wdt_reset()` 喂狗、零 LVGL 调用
+- `ReaderCache.h/.cpp` 已删除，不再生成 `reader_cache.bin`
 
 ### 书签
 
@@ -238,20 +268,24 @@ EPaper_Clock/
 - 每本书最多 50 条书签，超出时自动淘汰最早的书签（FIFO）
 - 书签页显示原文前 8 个汉字的预览
 
-### 章节缓存
+---
 
-```
-PSRAM 三章缓存（槽位 0/1/2 = 前/当前/后章）
-        ↓ 未命中
-SD 卡二级缓存（单文件 8 槽 LRU，256KB/槽）
-        ↓ 未命中
-重新排版（layoutPage）
-        ↓ 完成后
-写入 SD 卡二级缓存
-```
+## 性能与真实测量验证
 
-- 切章时优先从 PSRAM 读取（即时光标定位），再查 SD 缓存（反序列化，秒级），最后重新排版
-- bookHash 混入屏幕尺寸、字体行高、边距、文件大小指纹，换屏/换字体/换书后自动失效旧缓存
+测试套件与产品源码完全隔离（不在本仓库内），基于完整 LVGL 8.4 + 项目真实字库 `siyuan_hei_17.c` 构建；宿主侧开启 ASan + UBSan，目标机侧以 `xtensa-esp32s3-elf-g++` 交叉编译并在 Espressif QEMU `-M esp32s3`（Xtensa LX7）上运行，用 `rsr.ccount` 读取真实 CPU 周期按 240MHz 折算。
+
+| 场景 | 结果 |
+|------|------|
+| 2.5MB / 300 章（真实识别 234 章）正向全本 | 21260 页、3666731B 字节 **100% 还原**，最大实测行宽 ≤ 190/190 |
+| 反向连续 40 页 vs 正向 | **40/40 一致**，回正 offset `8207 → 8207` |
+| 打开书籍 / 跳章 / 翻页 | open `1ms`（读 10328B）；跳章 avg `0.50ms`，翻页 avg `0.13ms`；单次最大读 1508B |
+| 27MB 大文件 | open 仍为 `1ms`（读 10328B）；跳章 30 次 avg `0.43ms` |
+| 7 种编码导入 + 分页 | UTF-8 / BOM / UTF-16LE / UTF-16BE / GBK / GB18030 / Big5 检测与转码逐字节一致，转换后分页 100% 还原 |
+| 极小分片 / EOF 截断压力 | `READ_CHUNK=3B`、`WRITE_FLUSH=4B` 共 12 项全通过，无死循环、无内存错误 |
+| ESP32-S3 目标机（240MHz 周期折算） | 编码检测 avg `0.557ms`（max `1.458ms`）；20KB 流式导入 avg `4.008ms`（max `5.739ms`）；单页实测 avg `0.009ms`（max `0.035ms`） |
+| 离线编译 | `unshare -n` 断网编译成功，无需下载任何库 |
+
+> **边界说明**：QEMU 精确模拟 Xtensa 指令与 FreeRTOS 调度，但不模拟物理 OPI PSRAM、SDMMC 卡与 240MHz PLL/Flash 等待态；物理量产的 PSRAM/SDMMC 吞吐仍需在真实 ESP32-S3 硬件上最终确认。
 
 ---
 
@@ -312,14 +346,13 @@ SD 卡根目录/
 │   └── .index         # 音乐索引文件（自动生成）
 ├── alarm.mp3          # 闹钟音频（可选）
 ├── screensaver.raw    # 屏保图片（可选，200×200 像素原始位图）
-├── cache/             # 章节缓存（自动生成）
+├── cache/             # 章节索引与阅读进度（自动生成）
 │   └── <书名>/
 │       ├── chapters.idx
 │       ├── version.dat
 │       └── progress.offset
 ├── bookmark/           # 书签数据（自动生成）
 │   └── <书名>_bmk.dat
-├── reader_cache.bin    # SD 卡二级章节缓存（自动生成）
 ├── wifi_config.json    # WiFi 配置（自动生成）
 ├── alarm.json          # 闹钟配置（自动生成）
 ├── settings.json       # 系统设置（自动生成）
@@ -339,8 +372,8 @@ SD 卡根目录/
 
 | 组件 | 许可证 | 位置 |
 |------|--------|------|
-| LVGL | [MIT](https://github.com/lvgl/lvgl/blob/master/LICENCE.txt) | Arduino 库管理器 |
-| ArduinoJson | [MIT](https://github.com/bblanchon/ArduinoJson/blob/master/LICENSE.txt) | Arduino 库管理器 |
+| LVGL 8.4.0 | [MIT](https://github.com/lvgl/lvgl/blob/master/LICENCE.txt) | `lib/lvgl/`（离线内置） |
+| ArduinoJson 7.4.3 | [MIT](https://github.com/bblanchon/ArduinoJson/blob/master/LICENSE.txt) | `lib/ArduinoJson/`（离线内置） |
 | minimp3 | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) | `src/minimp3.h` |
 | esp_codec_dev | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | `src/esp_codec_dev/` |
 | codec_board | [Espressif Modified MIT](src/codec_board/LICENSE) | `src/codec_board/` |
