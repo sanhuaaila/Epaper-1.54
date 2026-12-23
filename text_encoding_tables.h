@@ -2741,7 +2741,7 @@ static constexpr uint16_t BIG5[126*157] = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0,0,0,0,0,0,
 };
-struct Range { uint32_t start, len, delta; };
+struct Range { uint32_t start, len; int32_t delta; };
 static constexpr Range GB18030_4B[] = {
   {0,36,128},
   {36,2,129},
