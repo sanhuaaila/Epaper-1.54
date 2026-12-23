@@ -97,9 +97,8 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 EPaper_Clock/
 ├── EPaper_Clock.ino          # 主程序：setup/loop、按键处理、状态机调度
 ├── AppUI.h / .cpp            # UI 页面：主界面、书架、阅读器、菜单、WiFi、闹钟、音乐
-├── Reader.h / .cpp           # 阅读器核心：TXT 解析、排版引擎、三章缓存
-├── ReaderCache.h / .cpp      # SD 卡二级章节缓存（单文件 8 槽 LRU）
-├── ChapterManager.h / .cpp   # 章节识别引擎（22 种格式）+ 索引构建
+├── Reader.h / .cpp           # 阅读器核心：按需单页排版 + 相邻页窗口（O(1) 打开/翻页/跳章）
+├── ChapterManager.h / .cpp   # 定长章节索引（80B/条，O(1) 随机读）+ 后台增量构建
 ├── music_player.h / .cpp     # MP3/WAV 播放器（FreeRTOS 任务）
 ├── board_power_bsp.h / .cpp  # 电源管理、电池 ADC、深度/轻度休眠
 ├── epaper_driver_bsp.h / .cpp# SSD1681 墨水屏 SPI 驱动（全刷/局部刷新）
