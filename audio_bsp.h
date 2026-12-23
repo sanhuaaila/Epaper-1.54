@@ -11,9 +11,6 @@ extern "C" {
 // 初始化音频硬件（I2S + Codec）
 void audio_bsp_init(void);
 
-// 初始化播放（打开播放通道）
-void audio_play_init(void);
-
 // 设置输出音量 (0-100)
 void audio_set_volume(uint8_t vol);
 

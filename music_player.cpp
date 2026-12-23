@@ -23,8 +23,6 @@ MusicPlayer::~MusicPlayer() {
 bool MusicPlayer::init() {
     Serial.println("[MUSIC] init: calling audio_bsp_init");
     audio_bsp_init();
-    Serial.println("[MUSIC] init: calling audio_play_init");
-    audio_play_init();
     Serial.printf("[MUSIC] init: setting volume to %d\n", volume);
     audio_set_volume(volume);
     Serial.println("[MUSIC] init: done");
@@ -183,35 +181,15 @@ static void playbackTaskEntry(void* param) {
     vTaskDelete(NULL);
 }
 
-bool MusicPlayer::play(int index) {
-    int count = getCount();
-    Serial.printf("[MUSIC] play(%d), count=%d\n", index, count);
-    if (index < 0 || index >= count) {
-        Serial.println("[MUSIC] play: invalid index");
-        return false;
-    }
-
-    // 如果正在播放，先停止
-    if (playing) {
-        Serial.println("[MUSIC] play: stopping current");
-        stop();
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    currentIndex = index;
+bool MusicPlayer::startPlaybackTask() {
     playing = true;
     paused = false;
     stopRequest = false;
     songFinished = false;
-    playTaskHandle = nullptr;
-
-    // 重置进度字段：避免上一曲的 bytesPerSec/totalBytes 残留导致
-    // 新曲目第一帧解析前 UI 用旧值算出错误的总时长（表现为总时长跳动）
+    // 进度显式清零：避免上一曲残留码率/时长导致 UI 显示跳动
     currentBytes = 0;
     totalBytes = 0;
     bytesPerSec = 0;
-
-    Serial.printf("[MUSIC] play: creating task for index %d\n", index);
 
     // 创建播放任务，固定到 Core 0（主循环在 Core 1）
     BaseType_t ret = xTaskCreatePinnedToCore(
@@ -220,112 +198,56 @@ bool MusicPlayer::play(int index) {
         32768,
         this,
         5,
-        &playTaskHandle,
-        0       // Core 0，避免与主循环竞争
+        nullptr,
+        0
     );
-
     if (ret != pdPASS) {
-        Serial.println("[MUSIC] play: task creation FAILED");
+        Serial.println("[MUSIC] task creation FAILED");
         playing = false;
-        playTaskHandle = nullptr;
+        taskFilePath = String();
+        return false;
+    }
+    return true;
+}
+
+bool MusicPlayer::play(int index) {
+    int count = getCount();
+    Serial.printf("[MUSIC] play(%d), count=%d\n", index, count);
+    if (index < 0 || index >= count) {
+        Serial.println("[MUSIC] play: invalid index");
         return false;
     }
 
-    Serial.println("[MUSIC] play: task created OK");
-    return true;
+    stop();
+    currentIndex = index;
+    taskFilePath = String();   // 索引模式
+    return startPlaybackTask();
 }
 
 bool MusicPlayer::playFile(const String& path, bool isMp3) {
     Serial.printf("[MUSIC] playFile: '%s' (mp3=%d)\n", path.c_str(), isMp3);
-
-    // 如果正在播放，先停止
-    if (playing) {
-        Serial.println("[MUSIC] playFile: stopping current");
-        stop();
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
+    stop();
     taskFilePath = path;
     taskIsMp3 = isMp3;
     currentIndex = -1;
-    playing = true;
-    paused = false;
-    stopRequest = false;
-    songFinished = false;
-    playTaskHandle = nullptr;
-
-    currentBytes = 0;
-    totalBytes = 0;
-    bytesPerSec = 0;
-
-    BaseType_t ret = xTaskCreatePinnedToCore(
-        playbackTaskEntry,
-        "audio_play",
-        32768,
-        this,
-        5,
-        &playTaskHandle,
-        0
-    );
-
-    if (ret != pdPASS) {
-        Serial.println("[MUSIC] playFile: task creation FAILED");
-        playing = false;
-        playTaskHandle = nullptr;
-        taskFilePath = String();
-        return false;
-    }
-
-    Serial.println("[MUSIC] playFile: task created OK");
-    return true;
+    return startPlaybackTask();
 }
 
 void MusicPlayer::pause() {
-    if (playing && !paused) {
-        paused = true;
-    }
+    if (playing && !paused) paused = true;
 }
 
 void MusicPlayer::resume() {
-    if (playing && paused) {
-        paused = false;
-    }
+    if (playing && paused) paused = false;
 }
 
 void MusicPlayer::stop() {
-    if (playing) {
-        stopRequest = true;
-        // 等待任务自行退出
-        int timeout = 50;
-        while (playing && timeout > 0) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            timeout--;
-        }
-        // 超时后任务可能仍在运行（I2S DMA 阻塞），强制删除避免下次 play() 时双任务并发
-        // 双任务并发会导致：stopRequest 被新 play() 重置为 false，旧任务永不退出，
-        // 两个任务同时操作 I2S 和 SD 卡
-        if (playing && playTaskHandle != nullptr) {
-            Serial.println("[MUSIC] stop: timeout, force deleting task");
-            TaskHandle_t h = playTaskHandle;
-            playTaskHandle = nullptr;
-            vTaskDelete(h);
-            // vTaskDelete 不调用 C++ 析构/不执行 free，兜底释放任务持有的堆资源
-            // 防止反复 stop 超时后耗尽 FATFS 文件句柄和堆内存
-            if (taskMp3d)     { free(taskMp3d);     taskMp3d = nullptr; }
-            if (taskReadBuf)  { free(taskReadBuf);  taskReadBuf = nullptr; }
-            if (taskPcmBuf)   { free(taskPcmBuf);   taskPcmBuf = nullptr; }
-            if (taskWavBuf)   { free(taskWavBuf);   taskWavBuf = nullptr; }
-            // 注意：taskFile 指向任务栈上的 File 局部变量，vTaskDelete 后栈已释放，
-            // 通过 taskFile->close() 解引用是 use-after-free。文件句柄无法安全回收，
-            // 接受泄漏（仅强制删除路径，正常退出时任务自行 close）
-            taskFile = nullptr;
-            // 强制删除时任务没机会自行调用 audio_play_stop()，需要在此释放 codec
-            audio_play_stop();
-        }
-        playing = false;
-        paused = false;
-        playTaskHandle = nullptr;
-        // 正常退出路径：任务已自行调用 audio_play_stop()，无需重复调用
+    if (!playing) return;
+    stopRequest = true;
+    // 只等待任务自然退出；文件、解码缓冲与 codec 均由任务自行释放（I4）。
+    // audio_play_write 带超时，故等待有界，无需强杀与外部兜底 free。
+    while (playing) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -382,103 +304,60 @@ int MusicPlayer::getNextIndex() {
 // ========== 播放任务 ==========
 
 void MusicPlayer::playbackTask() {
-    // playFile 模式：直接播放指定路径，绕过音乐索引，循环播放直到 stop()
-    if (taskFilePath.length() > 0) {
-        Serial.printf("[MUSIC] task (file mode): '%s' (mp3=%d)\n", taskFilePath.c_str(), taskIsMp3);
+    bool ok = false;
 
+    if (taskFilePath.length() > 0) {
+        // playFile 模式：直接播放指定路径，循环播放直到 stop()
+        Serial.printf("[MUSIC] task (file mode): '%s' (mp3=%d)\n", taskFilePath.c_str(), taskIsMp3);
         while (!stopRequest) {
             File file = SD_MMC.open(taskFilePath.c_str(), FILE_READ);
             if (!file) {
                 Serial.println("[MUSIC] task (file mode): file open FAILED");
-                audio_play_stop();
-                playing = false;
                 break;
             }
-
             totalBytes = file.size();
             currentBytes = 0;
-            taskFile = &file;
-
-            bool ok = false;
-            if (taskIsMp3) {
-                ok = playMP3(file);
-            } else {
-                ok = playWAV(file);
-            }
-
+            ok = taskIsMp3 ? playMP3(file) : playWAV(file);
             file.close();
-            taskFile = nullptr;
-
-            if (stopRequest || !ok) break;
+            if (!ok) break;
             // 播放完毕后循环重播（闹钟持续响铃），直到 stop() 被调用
             Serial.println("[MUSIC] task (file mode): looping");
         }
-
-        audio_play_stop();
-        taskFilePath = String();  // 清除 playFile 模式
-        playing = false;
-        paused = false;
-        return;
-    }
-
-    // 索引模式（正常音乐播放）
-    int count = getCount();
-    Serial.printf("[MUSIC] task started, currentIndex=%d, count=%d\n", currentIndex, count);
-
-    if (currentIndex < 0 || currentIndex >= count) {
-        Serial.println("[MUSIC] task: invalid index, abort");
-        playing = false;
-        return;
-    }
-
-    // 从索引文件读取文件名和格式
-    char nameBuf[MUSIC_INDEX_NAME_LEN + 1];
-    uint8_t fmt = MUSIC_INDEX_FMT_WAV;
-    if (!getIndexEntry(currentIndex, fmt, nameBuf, sizeof(nameBuf))) {
-        Serial.println("[MUSIC] task: getIndexEntry FAILED");
-        // 失败时仍需调用 audio_play_stop 释放 codec
-        // 不设置 songFinished：避免单曲循环模式下 next() 返回同一索引导致死循环
-        audio_play_stop();
-        playing = false;
-        return;
-    }
-
-    String path = String("/music/") + String(nameBuf);
-    bool isMp3 = (fmt == MUSIC_INDEX_FMT_MP3);
-
-    Serial.printf("[MUSIC] task: opening '%s' (mp3=%d)\n", path.c_str(), isMp3);
-
-    File file = SD_MMC.open(path.c_str(), FILE_READ);
-    if (!file) {
-        Serial.println("[MUSIC] task: file open FAILED");
-        // 释放 codec，不设置 songFinished 避免单曲循环死循环
-        audio_play_stop();
-        playing = false;
-        return;
-    }
-
-    Serial.printf("[MUSIC] task: file opened, size=%d\n", file.size());
-    totalBytes = file.size();
-    currentBytes = 0;
-    taskFile = &file;  // 供 stop() 兜底关闭
-
-    bool ok = false;
-    if (isMp3) {
-        Serial.println("[MUSIC] task: playing MP3");
-        ok = playMP3(file);
+        taskFilePath = String();
     } else {
-        Serial.println("[MUSIC] task: playing WAV");
-        ok = playWAV(file);
+        // 索引模式：单曲播放
+        int count = getCount();
+        Serial.printf("[MUSIC] task started, currentIndex=%d, count=%d\n", currentIndex, count);
+        if (currentIndex >= 0 && currentIndex < count) {
+            char nameBuf[MUSIC_INDEX_NAME_LEN + 1];
+            uint8_t fmt = MUSIC_INDEX_FMT_WAV;
+            if (getIndexEntry(currentIndex, fmt, nameBuf, sizeof(nameBuf))) {
+                String path = String("/music/") + String(nameBuf);
+                bool isMp3 = (fmt == MUSIC_INDEX_FMT_MP3);
+                Serial.printf("[MUSIC] task: opening '%s' (mp3=%d)\n", path.c_str(), isMp3);
+                File file = SD_MMC.open(path.c_str(), FILE_READ);
+                if (file) {
+                    Serial.printf("[MUSIC] task: file opened, size=%d\n", file.size());
+                    totalBytes = file.size();
+                    currentBytes = 0;
+                    ok = isMp3 ? playMP3(file) : playWAV(file);
+                    Serial.printf("[MUSIC] task: playback finished, ok=%d\n", ok);
+                    file.close();
+                } else {
+                    Serial.println("[MUSIC] task: file open FAILED");
+                }
+            } else {
+                Serial.println("[MUSIC] task: getIndexEntry FAILED");
+            }
+        } else {
+            Serial.println("[MUSIC] task: invalid index, abort");
+        }
+        // 仅正常播放完毕才通知 UI 自动跳下一曲（失败不置位，避免单曲循环死循环）
+        if (!stopRequest && ok) songFinished = true;
     }
 
-    Serial.printf("[MUSIC] task: playback finished, ok=%d\n", ok);
-    file.close();
-    taskFile = nullptr;  // 正常退出，清理标记
+    // 单一出口：File 与解码缓冲已在各函数内局部释放，此处统一关闭 codec（I4）
     audio_play_stop();
-
-    if (!stopRequest && ok) {
-        songFinished = true;  // 仅正常播放完毕才通知 UI 自动跳下一曲
-    }
     playing = false;
     paused = false;
 }
@@ -579,7 +458,6 @@ bool MusicPlayer::playWAV(File& file) {
         Serial.println("[MUSIC] WAV: malloc failed");
         return false;
     }
-    taskWavBuf = buf;  // 供 stop() 兜底释放
 
     Serial.println("[MUSIC] WAV: starting playback loop");
     uint32_t totalWritten = 0;
@@ -610,8 +488,6 @@ bool MusicPlayer::playWAV(File& file) {
 
     Serial.printf("[MUSIC] WAV: done, totalWritten=%lu, stopRequest=%d\n", totalWritten, (int)stopRequest.load());
     free(buf);
-    taskWavBuf = nullptr;  // 正常退出，清理标记
-    // 正常退出（EOF 或 stop）均返回 true；codec 打开失败已在上方提前 return false
     return true;
 }
 
@@ -625,16 +501,15 @@ bool MusicPlayer::playMP3(File& file) {
     const size_t pcmBufSize = MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t);
     uint8_t* readBuf = (uint8_t*)malloc(readBufSize);
     int16_t* pcmBuf = (int16_t*)malloc(pcmBufSize);
+    auto cleanup = [&]() {
+        free(mp3d);
+        free(readBuf);
+        free(pcmBuf);
+    };
     if (!mp3d || !readBuf || !pcmBuf) {
-        if (mp3d) free(mp3d);
-        if (readBuf) free(readBuf);
-        if (pcmBuf) free(pcmBuf);
+        cleanup();
         return false;
     }
-    // 供 stop() 兜底释放（vTaskDelete 不会执行下面的 free）
-    taskMp3d = mp3d;
-    taskReadBuf = readBuf;
-    taskPcmBuf = pcmBuf;
     mp3dec_init(mp3d);
 
     size_t bytesLeft = 0;
@@ -690,12 +565,7 @@ bool MusicPlayer::playMP3(File& file) {
             Serial.printf("[MUSIC] MP3: hz=%d channels=%d bitrate=%d\n", info.hz, info.channels, info.bitrate_kbps);
             if (!audio_play_start(info.hz, info.channels, 16)) {
                 Serial.println("[MUSIC] MP3: codec open failed, abort");
-                free(mp3d);
-                free(readBuf);
-                free(pcmBuf);
-                taskMp3d = nullptr;
-                taskReadBuf = nullptr;
-                taskPcmBuf = nullptr;
+                cleanup();
                 return false;
             }
             if (info.bitrate_kbps > 0) {
@@ -721,13 +591,7 @@ bool MusicPlayer::playMP3(File& file) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
-    free(mp3d);
-    free(readBuf);
-    free(pcmBuf);
-    taskMp3d = nullptr;     // 正常退出，清理标记
-    taskReadBuf = nullptr;
-    taskPcmBuf = nullptr;
-    // 正常退出（EOF 或 stop）均返回 true；codec 打开失败已在上方提前 return false
+    cleanup();
     return true;
 
 #else

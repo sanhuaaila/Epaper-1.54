@@ -11,12 +11,68 @@
 
 extern void updateBatteryDisplay();
 extern void scanBookshelf();
-extern volatile bool g_busyBuilding;
 
 #define UPLOAD_BUF_SIZE 32768
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufPos = 0;
 static bool uploadWriteFailed = false;  // 跟踪 SD 写入是否失败
+
+static void uploadResetBuf() {
+    free(uploadBuf);
+    uploadBuf = nullptr;
+    uploadBufPos = 0;
+}
+
+static bool uploadBeginBuf() {
+    uploadResetBuf();
+    uploadBuf = (uint8_t*)malloc(UPLOAD_BUF_SIZE);
+    return uploadBuf != nullptr;
+}
+
+// 分块缓冲写入 SD，满 32KB 时刷盘
+static void uploadWriteChunk(HTTPUpload& upload) {
+    if (!uploadFile || !uploadBuf || uploadWriteFailed) return;
+    const uint8_t* src = upload.buf;
+    size_t remaining = upload.currentSize;
+    while (remaining > 0) {
+        size_t space = UPLOAD_BUF_SIZE - uploadBufPos;
+        if (space == 0) {
+            if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
+                uploadWriteFailed = true;
+                break;
+            }
+            uploadBufPos = 0;
+            space = UPLOAD_BUF_SIZE;
+        }
+        size_t copy = (remaining < space) ? remaining : space;
+        memcpy(uploadBuf + uploadBufPos, src, copy);
+        uploadBufPos += copy;
+        src += copy;
+        remaining -= copy;
+    }
+}
+
+// 刷入剩余缓冲并关闭文件；返回本次上传是否成功完成
+static bool uploadFinish() {
+    bool ok = false;
+    if (uploadFile && uploadBuf && !uploadWriteFailed) {
+        if (uploadBufPos > 0) {
+            if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
+                uploadWriteFailed = true;
+            }
+            uploadBufPos = 0;
+        }
+        uploadFile.close();
+        ok = !uploadWriteFailed;
+    }
+    uploadResetBuf();
+    return ok;
+}
+
+static void uploadAbort() {
+    if (uploadFile) { uploadFile.close(); uploadFile = File(); }
+    uploadResetBuf();
+}
 
 lv_obj_t *bookmarkPage = NULL;
 std::vector<uint32_t> bookmarkList;
@@ -125,7 +181,6 @@ static String bookmarkBookPath = "";
 
 void loadScreenSaver() {
     auto *drv = get_driver_handle();
-    if (!drv) return;
 
     // 重置标志：文件损坏或大小不匹配时不应保持旧的 hasScreenSaver=true，
     // 否则自动锁屏继续触发但 EPD_DisplayPart 未调用，屏幕卡在当前画面
@@ -144,17 +199,15 @@ void loadScreenSaver() {
         lv_obj_set_style_text_color(l, lv_color_black(), 0);
         lv_label_set_text(l, "屏保");
         lv_obj_center(l);
-        lv_scr_load_anim(lockScreenPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(lockScreenPage);
         lv_refr_now(NULL);
         return;
     }
-    
+
     File f = SD_MMC.open("/screensaver.raw", FILE_READ);
     if (!f) { hasScreenSaver = false; return; }
     uint8_t *buf = drv->getBuffer();
     int len = drv->getBufferLen();
-    if (!buf) { f.close(); return; }
-    
     uint8_t tmp[512];
     int total = 0;
     while (total < len) {
@@ -173,17 +226,59 @@ void loadScreenSaver() {
     }
 }
 
+// 按 UTF-8 字符数安全截断；超长时按 addEllipsis 追加 "..."
+static String utf8TruncateByChars(const String& src, int maxChars, bool addEllipsis) {
+    int bytePos = 0;
+    int charCount = 0;
+    int len = src.length();
+    while (bytePos < len && charCount < maxChars) {
+        uint8_t c = (uint8_t)src[bytePos];
+        int seqLen;
+        if ((c & 0x80) == 0) seqLen = 1;
+        else if ((c & 0xE0) == 0xC0) seqLen = 2;
+        else if ((c & 0xF0) == 0xE0) seqLen = 3;
+        else if ((c & 0xF8) == 0xF0) seqLen = 4;
+        else seqLen = 1;
+        if (bytePos + seqLen > len) break;
+        bytePos += seqLen;
+        charCount++;
+    }
+    if (bytePos >= len) return src;
+    return src.substring(0, bytePos) + (addEllipsis ? "..." : "");
+}
+
+// 路径穿越防护：只保留最后一级文件名，并替换非法字符
+static String sanitizeFilename(const String& filename) {
+    int lastSlash = filename.lastIndexOf('/');
+    int lastBackslash = filename.lastIndexOf('\\');
+    int splitAt = (lastSlash > lastBackslash) ? lastSlash : lastBackslash;
+    String safeName = (splitAt >= 0) ? filename.substring(splitAt + 1) : filename;
+    safeName.replace(":", "_");
+    safeName.replace("/", "_");
+    safeName.replace("\\", "_");
+    safeName.replace("..", "__");
+    return safeName;
+}
+
+// 目标文件已存在时追加 _1 / _2 ... 避免覆盖
+static String uniqueFilePath(const String& dir, const String& safeName, const String& fixedExt) {
+    String fullPath = dir + "/" + safeName;
+    if (!SD_MMC.exists(fullPath)) return fullPath;
+    int dotIdx = safeName.lastIndexOf('.');
+    String base = (dotIdx >= 0) ? safeName.substring(0, dotIdx) : safeName;
+    String ext = fixedExt.length() > 0 ? fixedExt
+                                       : ((dotIdx >= 0) ? safeName.substring(dotIdx) : "");
+    int cnt = 1;
+    while (SD_MMC.exists(dir + "/" + base + "_" + String(cnt) + ext)) cnt++;
+    return dir + "/" + base + "_" + String(cnt) + ext;
+}
+
 static String bookmarkPath(const String& bookPath) {
     String p = bookPath;
     int dot = p.lastIndexOf('.');
     if (dot > 0) p = p.substring(0, dot);
-    // 安全替换：如果路径不以 /book/ 开头，强制使用 /bookmark/ 前缀
-    if (p.startsWith("/book/")) {
-        p = "/bookmark/" + p.substring(6);  // 精确前缀替换，避免 replace 误伤书名
-    } else {
-        if (p.startsWith("/")) p = p.substring(1);
-        p = "/bookmark/" + p;
-    }
+    // 书籍路径统一为 /book/...，映射到 /bookmark/...
+    p = "/bookmark/" + p.substring(6);
     return p + "_bmk.dat";
 }
 
@@ -303,26 +398,7 @@ void createBookmarkPage() {
                     // 合并连续空格
                     while (preview.indexOf("  ") >= 0) preview.replace("  ", " ");
                     preview.trim();
-                    // UTF-8 安全截取前 8 个汉字
-                    // Arduino String::substring 按字节索引操作，不能直接用于 UTF-8
-                    // 改为手动遍历 UTF-8 序列，确保不截断多字节字符
-                    {
-                        int charCount = 0, bytePos = 0;
-                        int len = preview.length();
-                        while (bytePos < len && charCount < 8) {
-                            uint8_t c = (uint8_t)preview[bytePos];
-                            int seqLen;
-                            if ((c & 0x80) == 0) seqLen = 1;
-                            else if ((c & 0xE0) == 0xC0) seqLen = 2;
-                            else if ((c & 0xF0) == 0xE0) seqLen = 3;
-                            else if ((c & 0xF8) == 0xF0) seqLen = 4;
-                            else seqLen = 1;
-                            if (bytePos + seqLen > len) break;
-                            bytePos += seqLen;
-                            charCount++;
-                        }
-                        if (bytePos < len) preview = preview.substring(0, bytePos);
-                    }
+                    preview = utf8TruncateByChars(preview, 8, false);
                 }
             }
             // seek 失败或 read 失败时 preview 为空，但仍创建 label 保持索引一致
@@ -352,14 +428,8 @@ void createBookmarkPage() {
 
     lv_obj_set_content_height(bookmarkPage, startY + bookmarkList.size() * LINE_H + 10);
 
-    // selectedBookmarkIndex 已在函数开头按 bookmarkList.size() 限制，
-    // 但 seek 失败时 bookmarkItemLabels 可能更短，这里二次保护避免越界
-    if (!bookmarkItemLabels.empty()) {
-        int idx = selectedBookmarkIndex;
-        if (idx < 0) idx = 0;
-        if (idx >= (int)bookmarkItemLabels.size()) idx = (int)bookmarkItemLabels.size() - 1;
-        lv_obj_scroll_to_view(bookmarkItemLabels[idx], LV_ANIM_OFF);
-    }
+    // 每个书签恒对应一个 label，selectedBookmarkIndex 已在函数开头钳位
+    lv_obj_scroll_to_view(bookmarkItemLabels[selectedBookmarkIndex], LV_ANIM_OFF);
 }
 
 
@@ -468,7 +538,7 @@ static const char* const SELECT_ITEM_NAMES[SELECT_ITEM_COUNT] = {"阅读", "音�
 
 void updateSelectHighlight() {
     for (int i = 0; i < SELECT_ITEM_COUNT; i++) {
-        if (!selectItemLabels[i] || !lv_obj_is_valid(selectItemLabels[i])) continue;
+        if (!selectItemLabels[i]) continue;
         bool sel = (i == selectIndex);
         if (sel) {
             lv_obj_set_style_bg_color(selectItemLabels[i], lv_color_black(), 0);
@@ -540,7 +610,7 @@ void updateSettingsDisplay() {
 
 void updateSettingsHighlight() {
     for (int i = 0; i < SETTINGS_ITEM_COUNT; i++) {
-        if (!settingsItemLabels[i] || !lv_obj_is_valid(settingsItemLabels[i])) continue;
+        if (!settingsItemLabels[i]) continue;
         bool sel = (i == settingsSelectedIndex);
         if (sel) {
             lv_obj_set_style_bg_color(settingsItemLabels[i], lv_color_black(), 0);
@@ -621,7 +691,7 @@ void updateAlarmDisplay() {
 
 void updateAlarmHighlight() {
     for (int i = 0; i < ALARM_ITEM_COUNT; i++) {
-        if (!alarmItemLabels[i] || !lv_obj_is_valid(alarmItemLabels[i])) continue;
+        if (!alarmItemLabels[i]) continue;
         bool sel = (i == alarmSelectedIndex);
         if (sel) {
             lv_obj_set_style_bg_color(alarmItemLabels[i], lv_color_black(), 0);
@@ -812,10 +882,7 @@ void createMainPage() {
     dateLabel = NULL;
     hintLabel = NULL;
     mainInfoLabel = NULL;
-    // 检查 mainPage 是否仍有效（非 NULL 且未被 LVGL 删除）
-    if (!mainPage || !lv_obj_is_valid(mainPage)) {
-        // 旧 mainPage 已失效 — 创建全新屏幕对象，不依赖 lv_scr_act()
-        // lv_scr_act() 可能返回 readerPage/shelfPage 等任意页面，清理会误伤
+    if (!mainPage) {
         mainPage = lv_obj_create(NULL);
         lv_obj_set_size(mainPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     }
@@ -880,8 +947,7 @@ void createMainPage() {
 // ========== 主页时间更新 ==========
 
 void updateMainPageTime() {
-    if (!timeLabel || !lv_obj_is_valid(timeLabel)) return;
-    if (!dateLabel || !lv_obj_is_valid(dateLabel)) return;
+    if (!timeLabel || !dateLabel) return;
 
     struct tm timeinfo;
     if (!getLocalTime(&timeinfo, 100)) {
@@ -904,11 +970,6 @@ void updateMainPageTime() {
              timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
              weekdays[timeinfo.tm_wday]);
     lv_label_set_text(dateLabel, dateStr);
-}
-
-bool isTimeSynced() {
-    struct tm timeinfo;
-    return getLocalTime(&timeinfo, 0);
 }
 
 void createBookshelfPage() {
@@ -980,11 +1041,8 @@ lv_obj_t *lineLabels[MAX_PAGE_LINES] = {NULL};
 
 void createReaderPage() {
     Serial.printf("[BOOK] createReaderPage: enter\n");
-    // 先重置所有 label 指针，防止 displayReaderPage 读到悬空指针
+    // 重置旧 label 指针，页面常驻并由 lv_obj_clean() 重建内容（I1）
     for (int i = 0; i < MAX_PAGE_LINES; i++) lineLabels[i] = NULL;
-
-    // 如果 readerPage 已被 LVGL 删除（对象无效），重新创建
-    if (readerPage && !lv_obj_is_valid(readerPage)) readerPage = NULL;
 
     if (readerPage) {
         lv_obj_clean(readerPage);
@@ -998,35 +1056,17 @@ void createReaderPage() {
     int nLines = reader.getPageLines();
     int fontLH = reader.getFontLineHeight();
     int labelW = SCREEN_WIDTH - LEFT_MARGIN - RIGHT_MARGIN;
-    // labelW 下限保护：极端小屏幕（SCREEN_WIDTH < LEFT_MARGIN + RIGHT_MARGIN）时为负数，
-    // 传入 lv_obj_set_size 负值时 LVGL 行为未定义。与 maxAvailH 的处理保持对称
-    if (labelW < 1) labelW = 1;
     Serial.printf("[BOOK] createReaderPage: nLines=%d fontLH=%d labelW=%d\n",
                   nLines, fontLH, labelW);
 
-    // 先清空旧指针
-    for (int i = 0; i < MAX_PAGE_LINES; i++) lineLabels[i] = NULL;
-
-    // 创建 pageLines 个行 label（运行时测量值，不再硬编码）
-    // label 高度上限：不超过可用高度（SCREEN_HEIGHT - TOP_MARGIN - BOTTOM_MARGIN），
-    // 防止超大字体下 label 底部越出屏幕
-    int maxAvailH = SCREEN_HEIGHT - TOP_MARGIN - BOTTOM_MARGIN;
-    if (maxAvailH < 1) maxAvailH = 1;
     for (int i = 0; i < nLines && i < MAX_PAGE_LINES; i++) {
         lineLabels[i] = lv_label_create(readerPage);
         lv_obj_set_style_text_font(lineLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(lineLabels[i], lv_color_black(), 0);
-        int labelH = fontLH;
-        if (labelH > maxAvailH) labelH = maxAvailH;  // 防止越出屏幕
-        lv_obj_set_size(lineLabels[i], labelW, labelH);
-        // 用 LV_LABEL_LONG_CLIP 而非 LV_LABEL_LONG_DOT：
-        // DOT 模式超宽时把字符替换为 "..."（内容丢失）；
-        // CLIP 模式只裁剪像素，字符在内存中完整保留，左半部分仍可见。
-        // layoutPage 已按 safeMaxWidth 排版，正常情况不会溢出；
-        // 极端情况（单字符宽于 label）下 CLIP 保证内容不丢失。
+        lv_obj_set_size(lineLabels[i], labelW, fontLH);
+        // 排版限宽与 labelW 同源（I2）；CLIP 仅作为 label 控件的显示边界，
+        // 保证异常超宽时不换行破坏行布局、也不以 "..." 替换字符
         lv_label_set_long_mode(lineLabels[i], LV_LABEL_LONG_CLIP);
-        // label 溢出方向：仅水平裁剪，垂直方向完整显示（行高已适配）
-        lv_obj_set_style_clip_corner(lineLabels[i], false, 0);
         lv_obj_set_pos(lineLabels[i], LEFT_MARGIN, TOP_MARGIN + i * fontLH);
     }
     Serial.printf("[BOOK] createReaderPage: done\n");
@@ -1034,22 +1074,15 @@ void createReaderPage() {
 
 // 使用 CachedPage 数据显示阅读页（含逐行两端对齐）
 void displayReaderPage(const CachedPage& page) {
-    Serial.printf("[BOOK] displayReaderPage: enter readerPage=%p valid=%d\n",
-                  readerPage, readerPage ? lv_obj_is_valid(readerPage) : 0);
-    if (!readerPage || !lv_obj_is_valid(readerPage)) {
-        Serial.printf("[BOOK] displayReaderPage: readerPage invalid -> return\n");
-        return;
-    }
+    if (!readerPage) return;
     int nLines = reader.getPageLines();
     int lineStart = 0;
     int totalLen = page.text.length();
-    int labelW = SCREEN_WIDTH - LEFT_MARGIN - RIGHT_MARGIN;
-    if (labelW < 1) labelW = 1;
     Serial.printf("[BOOK] displayReaderPage: nLines=%d totalLen=%d lineCount=%u\n",
                   nLines, totalLen, page.lineCount);
 
     for (int i = 0; i < nLines && i < MAX_PAGE_LINES; i++) {
-        if (!lineLabels[i] || !lv_obj_is_valid(lineLabels[i])) continue;
+        if (!lineLabels[i]) continue;
 
         if (i >= page.lineCount) {
             lv_obj_add_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
@@ -1072,38 +1105,8 @@ void displayReaderPage(const CachedPage& page) {
         }
 
         lv_label_set_text(lineLabels[i], lineText.c_str());
-
-        // ---- 渲染后实测行宽 + 自动降低 letter_space 重试 ----
-        // layoutPage 用 getCharWidth 逐字累加估算行宽，但 LVGL 实际渲染时可能因
-        // kerning / ligature / 字体缺失字形 fallback 等原因产生偏差。
-        // 极端场景下实际行宽 > labelW，末字像素会被 CLIP 裁剪（字符本身不丢，仅裁剪像素）。
-        // 此处用 lv_txt_get_size 实测渲染行宽，超宽时降低 letter_space 重试。
-        // 使用二分法查找最大的不超宽 letter_space，最多 log2(256) = 8 次测量，
-        // 比逐像素下降（最坏 255 次）快 30 倍，对翻页性能几乎无影响。
-        int16_t ls = page.lineLetterSpace[i];
-        if (ls > 0 && !lineText.isEmpty()) {
-            const lv_font_t* font = lv_obj_get_style_text_font(lineLabels[i], 0);
-            lv_point_t actualSize;
-            lv_txt_get_size(&actualSize, lineText.c_str(), font, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-            if (actualSize.x > labelW) {
-                // 二分查找：在 [-2, ls] 范围内找最大的不超宽 letter_space
-                // 允许微负值压缩字符间距，避免 best=0 仍超宽时末字被 CLIP 不可见
-                const int MIN_LS = -2;
-                int lo = MIN_LS, hi = ls, best = MIN_LS;
-                while (lo <= hi) {
-                    int mid = (lo + hi) / 2;
-                    lv_txt_get_size(&actualSize, lineText.c_str(), font, mid, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-                    if (actualSize.x <= labelW) {
-                        best = mid;
-                        lo = mid + 1;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                ls = (int16_t)best;
-            }
-        }
-        lv_obj_set_style_text_letter_space(lineLabels[i], ls, 0);
+        // 排版期与显示期同源字宽（I2），直接应用两端对齐间距
+        lv_obj_set_style_text_letter_space(lineLabels[i], page.lineLetterSpace[i], 0);
     }
     // 超出 pageLines 的旧 label（如果存在）隐藏
     for (int i = nLines; i < MAX_PAGE_LINES; i++) {
@@ -1153,16 +1156,12 @@ void createMenuPage() {
     lv_obj_align(info, LV_ALIGN_BOTTOM_LEFT, 10, -10);
 
     menuSelectedIndex = 0;
-    if (menuOptionLabels[0] != NULL) {
-        lv_obj_set_style_bg_color(menuOptionLabels[0], lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(menuOptionLabels[0], LV_OPA_COVER, 0);
-        lv_obj_set_style_text_color(menuOptionLabels[0], lv_color_white(), 0);
-    }
+    lv_obj_set_style_bg_color(menuOptionLabels[0], lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(menuOptionLabels[0], LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(menuOptionLabels[0], lv_color_white(), 0);
     for (int i = 1; i < 3; i++) {
-        if (menuOptionLabels[i] != NULL) {
-            lv_obj_set_style_bg_opa(menuOptionLabels[i], LV_OPA_TRANSP, 0);
-            lv_obj_set_style_text_color(menuOptionLabels[i], lv_color_black(), 0);
-        }
+        lv_obj_set_style_bg_opa(menuOptionLabels[i], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(menuOptionLabels[i], lv_color_black(), 0);
     }
 }
 
@@ -1354,24 +1353,7 @@ void createTransferPage() {
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
     // WiFi 名称（UTF-8 安全截断：最多 12 个字符避免超宽）
-    String displaySSID = wifiConfigSSID;
-    {
-        int charCount = 0, bytePos = 0;
-        int len = displaySSID.length();
-        while (bytePos < len && charCount < 12) {
-            uint8_t c = (uint8_t)displaySSID[bytePos];
-            int seqLen;
-            if ((c & 0x80) == 0) seqLen = 1;
-            else if ((c & 0xE0) == 0xC0) seqLen = 2;
-            else if ((c & 0xF0) == 0xE0) seqLen = 3;
-            else if ((c & 0xF8) == 0xF0) seqLen = 4;
-            else seqLen = 1;
-            if (bytePos + seqLen > len) break;
-            bytePos += seqLen;
-            charCount++;
-        }
-        if (bytePos < len) displaySSID = displaySSID.substring(0, bytePos) + "...";
-    }
+    String displaySSID = utf8TruncateByChars(wifiConfigSSID, 12, true);
 
     lv_obj_t *wifiLine = lv_label_create(transferPage);
     lv_obj_set_style_text_font(wifiLine, &APP_FONT, 0);
@@ -1553,61 +1535,21 @@ void ensureWebRoutes() {
     }, []() {
         HTTPUpload& upload = server.upload();
         if (upload.status == UPLOAD_FILE_START) {
-            if (currentState != STATE_TRANSFER) {
-                uploadWriteFailed = true;
-                return;
-            }
+            if (currentState != STATE_TRANSFER) { uploadWriteFailed = true; return; }
             uploadWriteFailed = false;
-            if (uploadFile) { uploadFile.close(); uploadFile = File(); }
-            if (uploadBuf) { free(uploadBuf); uploadBuf = nullptr; }
-            uploadBufPos = 0;
-            uploadBuf = (uint8_t*)malloc(UPLOAD_BUF_SIZE);
-            if (!uploadBuf) return;
+            uploadAbort();
+            if (!uploadBeginBuf()) return;
             // 固定路径覆盖写入
             if (SD_MMC.exists(ALARM_SOUND_PATH)) SD_MMC.remove(ALARM_SOUND_PATH);
             uploadFile = SD_MMC.open(ALARM_SOUND_PATH, FILE_WRITE);
-            if (!uploadFile) {
-                free(uploadBuf);
-                uploadBuf = nullptr;
-                return;
-            }
-            uploadBufPos = 0;
+            if (!uploadFile) { uploadResetBuf(); return; }
             Serial.println("[ALARM] Uploading alarm.mp3...");
         } else if (upload.status == UPLOAD_FILE_WRITE) {
-            if (uploadFile && uploadBuf && !uploadWriteFailed) {
-                const uint8_t* src = upload.buf;
-                size_t remaining = upload.currentSize;
-                while (remaining > 0) {
-                    size_t space = UPLOAD_BUF_SIZE - uploadBufPos;
-                    if (space == 0) {
-                        if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
-                            uploadWriteFailed = true;
-                            break;
-                        }
-                        uploadBufPos = 0;
-                        space = UPLOAD_BUF_SIZE;
-                    }
-                    size_t copy = (remaining < space) ? remaining : space;
-                    memcpy(uploadBuf + uploadBufPos, src, copy);
-                    uploadBufPos += copy;
-                    src += copy;
-                    remaining -= copy;
-                }
-            }
+            uploadWriteChunk(upload);
         } else if (upload.status == UPLOAD_FILE_END) {
-            if (uploadFile && uploadBuf && !uploadWriteFailed) {
-                if (uploadBufPos > 0) {
-                    if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
-                        uploadWriteFailed = true;
-                    }
-                    uploadBufPos = 0;
-                }
-                uploadFile.close();
-                Serial.println("[ALARM] alarm.mp3 uploaded");
-            }
-            if (uploadBuf) { free(uploadBuf); }
-            uploadBuf = nullptr;
-            uploadBufPos = 0;
+            if (uploadFinish()) Serial.println("[ALARM] alarm.mp3 uploaded");
+        } else if (upload.status == UPLOAD_FILE_ABORTED) {
+            uploadAbort();
         }
     });
 
@@ -1799,8 +1741,7 @@ void stopWiFiMode() {
     wifiAPStarted = false;
     apShutdownPendingTime = 0;
     // 清理上传缓冲
-    if (uploadBuf) { free(uploadBuf); uploadBuf = nullptr; uploadBufPos = 0; }
-    if (uploadFile) { uploadFile.close(); uploadFile = File(); }
+    uploadAbort();
     uploadWriteFailed = false;
     Serial.println("[WIFI] WiFi mode stopped");
 }
@@ -1828,138 +1769,34 @@ void handleFileUpload() {
 
     if (upload.status == UPLOAD_FILE_START) {
         // 仅传输模式允许上传（配网模式 AP 为开放热点，防止未授权上传）
-        if (currentState != STATE_TRANSFER) {
-            uploadWriteFailed = true;
-            return;
-        }
+        if (currentState != STATE_TRANSFER) { uploadWriteFailed = true; return; }
         uploadWriteFailed = false;
-        // 安全防护：关闭并重置上一次可能残留的 uploadFile
-        if (uploadFile) { uploadFile.close(); uploadFile = File(); }
-        // 动态分配上传缓冲区，用完即释放
-        // 先释放上一次可能残留的缓冲（连接意外断开时 UPLOAD_FILE_END/ABORTED 可能未触发）
-        if (uploadBuf) { free(uploadBuf); uploadBuf = nullptr; }
-        uploadBufPos = 0;
-        uploadBuf = (uint8_t*)malloc(UPLOAD_BUF_SIZE);
-        if (!uploadBuf) {
-            // malloc 失败：uploadFile 已在上方关闭重置，直接跳过本次上传
-            return;
-        }
+        uploadAbort();
+        if (!uploadBeginBuf()) return;
 
-        String filename = upload.filename;
-
-        // 路径穿越防护：只取文件名（去掉任何目录前缀）
-        {
-            int lastSlash = filename.lastIndexOf('/');
-            int lastBackslash = filename.lastIndexOf('\\');
-            int splitAt = (lastSlash > lastBackslash) ? lastSlash : lastBackslash;
-            if (splitAt >= 0) filename = filename.substring(splitAt + 1);
-        }
-
+        String filename = sanitizeFilename(upload.filename);
         String lowerName = filename;
         lowerName.toLowerCase();
 
         if (lowerName.endsWith(".txt")) {
             if (!SD_MMC.exists("/book")) SD_MMC.mkdir("/book");
-
-            String safeName = filename;
-            safeName.replace(":", "_");
-            safeName.replace("/", "_");
-            safeName.replace("\\", "_");
-            safeName.replace("..", "__");
-            String fullPath = "/book/" + safeName;
-            
-            if (SD_MMC.exists(fullPath)) {
-                int cnt = 1;
-                String base = safeName.substring(0, safeName.lastIndexOf('.'));
-                String ext = ".txt";
-                while (SD_MMC.exists("/book/" + base + "_" + String(cnt) + ext)) cnt++;
-                fullPath = "/book/" + base + "_" + String(cnt) + ext;
-            }
-
-            uploadFile = SD_MMC.open(fullPath, FILE_WRITE);
-            if (!uploadFile) {
-                free(uploadBuf);
-                uploadBuf = nullptr;
-                return;
-            }
-            uploadBufPos = 0;
-        }
-        else if (lowerName.endsWith(".raw")) {
+            uploadFile = SD_MMC.open(uniqueFilePath("/book", filename, ".txt"), FILE_WRITE);
+        } else if (lowerName.endsWith(".raw")) {
             // 删除旧的屏保文件，直接覆盖写入新的
-            if (SD_MMC.exists("/screensaver.raw")) {
-                SD_MMC.remove("/screensaver.raw");
-            }
+            if (SD_MMC.exists("/screensaver.raw")) SD_MMC.remove("/screensaver.raw");
             uploadFile = SD_MMC.open("/screensaver.raw", FILE_WRITE);
-            if (!uploadFile) {
-                free(uploadBuf);
-                uploadBuf = nullptr;
-                return;
-            }
-            uploadBufPos = 0;
-        }
-        else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
+        } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
             if (!SD_MMC.exists("/music")) SD_MMC.mkdir("/music");
-
-            String safeName = filename;
-            safeName.replace(":", "_");
-            safeName.replace("/", "_");
-            safeName.replace("\\", "_");
-            safeName.replace("..", "__");
-            String fullPath = "/music/" + safeName;
-
-            if (SD_MMC.exists(fullPath)) {
-                int dotIdx = safeName.lastIndexOf('.');
-                String base = safeName.substring(0, dotIdx);
-                String ext = safeName.substring(dotIdx);
-                int cnt = 1;
-                while (SD_MMC.exists("/music/" + base + "_" + String(cnt) + ext)) cnt++;
-                fullPath = "/music/" + base + "_" + String(cnt) + ext;
-            }
-
-            uploadFile = SD_MMC.open(fullPath, FILE_WRITE);
-            if (!uploadFile) {
-                free(uploadBuf);
-                uploadBuf = nullptr;
-                return;
-            }
-            uploadBufPos = 0;
-        }
-        else {
-            // 非预期类型：释放已分配的缓冲区后返回
-            free(uploadBuf);
-            uploadBuf = nullptr;
+            uploadFile = SD_MMC.open(uniqueFilePath("/music", filename, ""), FILE_WRITE);
+        } else {
+            uploadResetBuf();
             return;
         }
+        if (!uploadFile) uploadResetBuf();
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (uploadFile && uploadBuf && !uploadWriteFailed) {
-            const uint8_t* src = upload.buf;
-            size_t remaining = upload.currentSize;
-            while (remaining > 0) {
-                size_t space = UPLOAD_BUF_SIZE - uploadBufPos;
-                if (space == 0) {
-                    if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
-                        uploadWriteFailed = true;
-                        break;
-                    }
-                    uploadBufPos = 0;
-                    space = UPLOAD_BUF_SIZE;
-                }
-                size_t copy = (remaining < space) ? remaining : space;
-                memcpy(uploadBuf + uploadBufPos, src, copy);
-                uploadBufPos += copy;
-                src += copy;
-                remaining -= copy;
-            }
-        }
+        uploadWriteChunk(upload);
     } else if (upload.status == UPLOAD_FILE_END) {
-        if (uploadFile && uploadBuf && !uploadWriteFailed) {
-            if (uploadBufPos > 0) {
-                if (uploadFile.write(uploadBuf, uploadBufPos) != uploadBufPos) {
-                    uploadWriteFailed = true;
-                }
-                uploadBufPos = 0;
-            }
-            uploadFile.close();
+        if (uploadFinish()) {
             String endLower = String(upload.filename);
             endLower.toLowerCase();
             if (endLower.endsWith(".txt")) {
@@ -1967,18 +1804,12 @@ void handleFileUpload() {
             } else if (endLower.endsWith(".raw")) {
                 hasScreenSaver = true;
             } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
-                // 音乐文件上传后重新扫描
                 musicPlayer.scanFolder("/music");
             }
         }
-        if (uploadBuf) { free(uploadBuf); }
-        uploadBuf = nullptr;
-        // ★ 注意：不要在 upload handler 中调用 server.send()！
-        //   WebServer 库会在 UPLOAD_FILE_END 之后自动调用 handleUploadReply (replyFn) 来发送响应
+        // WebServer 库在 UPLOAD_FILE_END 之后自动调用 handleUploadReply 发送响应
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        if (uploadFile) uploadFile.close();
-        free(uploadBuf);
-        uploadBuf = nullptr;
+        uploadAbort();
     }
 }
 
@@ -2006,40 +1837,6 @@ int chapterGroupScrollOffset = 0; // 分组页滚动偏移
 lv_obj_t* chapterSelectLabels[LIST_LABEL_MAX] = {NULL};
 int chapterSelectLabelCount = 0;
 int chapterSelectScrollOffset = 0;
-
-// 安全清理章节页面对象（同时清空 label 缓存，防止悬空指针）
-// 注意：不要删除当前活动屏幕，否则 LVGL 会崩溃
-// 额外检查 g_navLocked：如果在导航动画执行期间，延迟清理
-bool cleanupChapterGroupPage() {
-    if (!chapterGroupPage) return true;
-    if (lv_scr_act() == chapterGroupPage) {
-        // 当前是活动页面，不能删除 — 调用方应确保先导航到其他页面
-        return false;
-    }
-    lv_obj_del(chapterGroupPage);
-    chapterGroupPage = NULL;
-    for (int i = 0; i < MAX_GROUP_LABELS; i++) {
-        chapterGroupLabels[i] = NULL;
-    }
-    chapterGroupLabelCount = 0;
-    chapterGroupScrollOffset = 0;
-    return true;
-}
-
-bool cleanupChapterSelectPage() {
-    if (!chapterSelectPage) return true;
-    if (lv_scr_act() == chapterSelectPage) {
-        return false;
-    }
-    lv_obj_del(chapterSelectPage);
-    chapterSelectPage = NULL;
-    for (int i = 0; i < LIST_LABEL_MAX; i++) {
-        chapterSelectLabels[i] = NULL;
-    }
-    chapterSelectLabelCount = 0;
-    chapterSelectScrollOffset = 0;
-    return true;
-}
 
 void createChapterGroupPage() {
     // 清除所有 label 缓存
@@ -2124,7 +1921,7 @@ void createChapterGroupPage() {
 }
 
 // 仅更新分组页高亮，不重建
-// 返回值：true=仅更新高亮，false=页面已重建（调用方需 lv_scr_load_anim）
+// 返回值：true=仅更新高亮，false=页面已重建（调用方需 lv_scr_load）
 bool updateChapterGroupHighlight() {
     if (!chapterGroupPage) return true;
 
@@ -2149,11 +1946,6 @@ bool updateChapterGroupHighlight() {
 
     // 仅更新高亮：遍历所有 label
     for (int i = 0; i < chapterGroupLabelCount; i++) {
-        if (!chapterGroupLabels[i] || !lv_obj_is_valid(chapterGroupLabels[i])) {
-            chapterGroupLabels[i] = NULL;
-            continue;
-        }
-
         int itemIndex = chapterGroupScrollOffset + i;
 
         if (itemIndex == chapterGroupSelectedItem) {
@@ -2164,10 +1956,6 @@ bool updateChapterGroupHighlight() {
             lv_obj_set_style_bg_opa(chapterGroupLabels[i], LV_OPA_TRANSP, 0);
             lv_obj_set_style_text_color(chapterGroupLabels[i], lv_color_black(), 0);
         }
-    }
-    if (chapterGroupLabelCount == 0) {
-        createChapterGroupPage();
-        return false;
     }
     lv_obj_invalidate(chapterGroupPage);
     return true;
@@ -2183,10 +1971,6 @@ void createChapterSelectPage() {
     chapterSelectCount = CHAPTERS_PER_GROUP;
     if (chapterSelectStart + chapterSelectCount > totalChapterCount) {
         chapterSelectCount = totalChapterCount - chapterSelectStart;
-    }
-    // 边界防护：确保 chapterSelectCount 不溢出
-    if (chapterSelectCount > totalChapterCount) {
-        chapterSelectCount = totalChapterCount;
     }
 
     // 确保 chapterSelectSelected 在有效范围内
@@ -2291,27 +2075,17 @@ void createChapterSelectPage() {
 }
 
 // 仅更新高亮状态，不重建页面
-// 返回值：true=仅更新高亮，false=页面已重建（调用方需 lv_scr_load_anim）
+// 返回值：true=仅更新高亮，false=页面已重建（调用方需 lv_scr_load）
 bool updateChapterSelectHighlight() {
     if (!chapterSelectPage) return true;
 
     const int VISIBLE_ITEMS = LIST_VISIBLE_ITEMS;
 
-    // 边界防护：如果 chapterSelectCount 为 0，重建页面
+    // chapterSelectSelected 已由 createChapterSelectPage 钳位；组内无章节时重建空提示
     if (chapterSelectCount == 0) {
         createChapterSelectPage();
         return false;
     }
-
-    // 二次确保 chapterSelectSelected 在有效范围内
-    if (chapterSelectCount == 0) {
-        chapterSelectSelected = 0;
-        createChapterSelectPage();
-        return false;
-    }
-    if (chapterSelectSelected < 0) chapterSelectSelected = 0;
-    if (chapterSelectSelected >= (int)chapterSelectCount)
-        chapterSelectSelected = (int)chapterSelectCount - 1;
 
     // 检查是否需要重新滚动（选中项移出可视区域）
     int newScrollOffset = 0;
@@ -2330,11 +2104,6 @@ bool updateChapterSelectHighlight() {
 
     // 仅更新高亮：遍历所有 label
     for (int i = 0; i < chapterSelectLabelCount; i++) {
-        if (!chapterSelectLabels[i] || !lv_obj_is_valid(chapterSelectLabels[i])) {
-            chapterSelectLabels[i] = NULL;
-            continue;
-        }
-
         int itemIndex = chapterSelectScrollOffset + i;
 
         if (itemIndex == chapterSelectSelected) {
@@ -2345,11 +2114,6 @@ bool updateChapterSelectHighlight() {
             lv_obj_set_style_bg_opa(chapterSelectLabels[i], LV_OPA_TRANSP, 0);
             lv_obj_set_style_text_color(chapterSelectLabels[i], lv_color_black(), 0);
         }
-    }
-    // 若所有 label 失效（labelCount==0），重建页面
-    if (chapterSelectLabelCount == 0) {
-        createChapterSelectPage();
-        return false;
     }
     // 标记页面需要重绘
     lv_obj_invalidate(chapterSelectPage);
@@ -2489,15 +2253,13 @@ void updateMusicListHighlight() {
 
     if (count == 0) {
         for (int i = 0; i < MUSIC_LIST_VISIBLE; i++) {
-            if (musicListLabels[i] && lv_obj_is_valid(musicListLabels[i])) {
-                if (i == 0) {
-                    lv_obj_clear_flag(musicListLabels[i], LV_OBJ_FLAG_HIDDEN);
-                    lv_label_set_text(musicListLabels[i], "(暂无音乐文件)");
-                    lv_obj_set_style_bg_opa(musicListLabels[i], LV_OPA_TRANSP, 0);
-                    lv_obj_set_style_text_color(musicListLabels[i], lv_color_black(), 0);
-                } else {
-                    lv_obj_add_flag(musicListLabels[i], LV_OBJ_FLAG_HIDDEN);
-                }
+            if (i == 0) {
+                lv_obj_clear_flag(musicListLabels[i], LV_OBJ_FLAG_HIDDEN);
+                lv_label_set_text(musicListLabels[i], "(暂无音乐文件)");
+                lv_obj_set_style_bg_opa(musicListLabels[i], LV_OPA_TRANSP, 0);
+                lv_obj_set_style_text_color(musicListLabels[i], lv_color_black(), 0);
+            } else {
+                lv_obj_add_flag(musicListLabels[i], LV_OBJ_FLAG_HIDDEN);
             }
         }
         return;
@@ -2513,7 +2275,7 @@ void updateMusicListHighlight() {
 
     for (int i = 0; i < MUSIC_LIST_VISIBLE; i++) {
         int idx = musicListScrollOffset + i;
-        if (!musicListLabels[i] || !lv_obj_is_valid(musicListLabels[i])) continue;
+        if (!musicListLabels[i]) continue;
 
         if (idx < count) {
             lv_obj_clear_flag(musicListLabels[i], LV_OBJ_FLAG_HIDDEN);
@@ -2745,7 +2507,7 @@ static const char* getPlayModeStr(PlayMode mode) {
 
 void updateMusicSettingsHighlight() {
     for (int i = 0; i < SETTINGS_COUNT; i++) {
-        if (!settingsLabels[i] || !lv_obj_is_valid(settingsLabels[i])) continue;
+        if (!settingsLabels[i]) continue;
 
         if (i == musicSettingsFocus) {
             lv_obj_set_style_bg_color(settingsLabels[i], lv_color_black(), 0);

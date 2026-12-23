@@ -133,21 +133,6 @@ public:
     // 获取指定章节的文件偏移
     uint32_t getChapterOffset(uint32_t chapterIndex);
 
-    // 获取指定章节对应的页面索引（用于秒跳转）
-    uint32_t getChapterPageIndex(uint32_t chapterIndex);
-
-    // ========== 增强查询接口 ==========
-
-    // 获取指定章节的层级类型
-    ChapterLevel getChapterLevel(uint32_t chapterIndex);
-
-    // 获取指定层级的章节索引范围（如获取所有"章"级别的章节）
-    // 返回该层级章节在总列表中的起始索引和数量
-    bool getLevelRange(ChapterLevel level, uint32_t& outStartIndex, uint32_t& outCount);
-
-    // 获取章节的层级深度（0=顶层，越大越深）
-    uint8_t getChapterDepth(uint32_t chapterIndex);
-
     // ========== PSRAM 管理 ==========
 
     // 尝试从缓存文件加载章节条目到 PSRAM
@@ -179,26 +164,14 @@ public:
 private:
     // ========== 内部方法 ==========
 
-    // 从文件中读取章节标题文本
-    String readTitleFromFile(uint32_t offset, uint16_t titleLen);
-
-    // 从缓存文件中读取指定章节的原始数据（含 pageIndex）
-    bool readEntryFromFile(uint32_t chapterIndex, ChapterEntry& entry);
-
-    // 从缓存文件中读取指定章节的原始数据（不含 pageIndex，旧格式兼容）
-    bool readEntryFromFileOld(uint32_t chapterIndex, ChapterEntry& entry);
-
     // 缓存版本标记文件路径
     String cacheVersionPath() const;
-
-    // 检查缓存版本是否匹配
-    bool checkCacheVersion();
 
     // 写入当前缓存版本标记
     void writeCacheVersion();
 
-    // 删除旧缓存并标记需要重建
-    void invalidateCache();
+    // 32KB 定长分段（无章节模式的统一实现）
+    uint32_t writeFixedSegments(File &chFile, uint32_t fileSize);
 
     // ========== 状态 ==========
 
@@ -214,10 +187,8 @@ private:
     bool hasPrologue = false;   // 首章前有内容时，自动插入序章（索引0）
 
     // getInfo() 位置缓存：记录上次读取的索引和文件位置
-    // 用于连续读取时避免从头遍历缓存文件
-    // 注意：不能用 0xFFFFFFFF，因为 getInfo(0) 时 internalIdx==0，
-    // 0xFFFFFFFF + 1 == 0（uint32_t 溢出）会误命中连续读取分支
-    uint32_t getInfoLastIndex = 0xFFFFFFFE;
+    bool hasInfoCache = false;
+    uint32_t getInfoLastIndex = 0;
     uint32_t getInfoLastPos = 0;
 };
 
@@ -254,26 +225,14 @@ namespace ChapterDetect {
         PG_ALL          = 0x3F,
     };
 
-    // 判断一行文本是否为章节标题行（不过滤）
-    bool isChapterLine(const String& line);
-
     // 判断一行文本是否为章节标题行（按主模式过滤）
     bool isChapterLineFiltered(const String& line, uint8_t allowedGroups);
-
-    // 识别章节层级类型
-    ChapterManager::ChapterLevel detectLevel(const String& line);
-
-    // 获取章节层级深度（基于层级类型）
-    uint8_t getLevelDepth(ChapterManager::ChapterLevel level);
 
     // 检查是否可能是误识别
     bool isLikelyFalsePositive(const String& line);
 
     // 检查是否包含合法的章节数字（中文数字/阿拉伯数字）
     bool hasValidChapterNumber(const String& line);
-
-    // 检查是否在黑名单中
-    bool isInBlacklist(const String& line);
 
     // 清理章节标题
     String cleanChapterTitle(const String& line);

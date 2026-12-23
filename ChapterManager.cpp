@@ -47,11 +47,8 @@ void ChapterManager::unbind() {
     bound = false;
     chapterCount = 0;
     hasPrologue = false;
-    // 重置 getInfo 位置缓存，防止切换书籍后读到旧位置
-    // 注意：不能设为 0xFFFFFFFF，因为 getInfo(0) 时 internalIdx==0，
-    // 而 0xFFFFFFFF + 1 == 0（uint32_t 溢出），会误命中"连续读取"分支并使用 getInfoLastPos=0（错误，正确起始是 4）
-    // 使用 -2 让 internalIdx == getInfoLastIndex + 1 永远不成立
-    getInfoLastIndex = 0xFFFFFFFE;
+    hasInfoCache = false;
+    getInfoLastIndex = 0;
     getInfoLastPos = 0;
 }
 
@@ -77,17 +74,6 @@ String ChapterManager::cacheVersionPath() const {
     return p;
 }
 
-bool ChapterManager::checkCacheVersion() {
-    String vPath = cacheVersionPath();
-    if (vPath.isEmpty() || !SD_MMC.exists(vPath)) return false;
-    File f = SD_MMC.open(vPath, FILE_READ);
-    if (!f) return false;
-    uint32_t ver = 0;
-    bool ok = (f.read((uint8_t*)&ver, 4) == 4 && ver == CACHE_VERSION);
-    f.close();
-    return ok;
-}
-
 void ChapterManager::writeCacheVersion() {
     String vPath = cacheVersionPath();
     if (vPath.isEmpty()) return;
@@ -101,19 +87,6 @@ void ChapterManager::writeCacheVersion() {
         uint32_t ver = CACHE_VERSION;
         f.write((uint8_t*)&ver, 4);
         f.close();
-    }
-}
-
-void ChapterManager::invalidateCache() {
-    // 删除旧 chapters.idx
-    String chPath = cachePath();
-    if (!chPath.isEmpty() && SD_MMC.exists(chPath)) {
-        SD_MMC.remove(chPath);
-    }
-    // 删除版本标记
-    String vPath = cacheVersionPath();
-    if (!vPath.isEmpty() && SD_MMC.exists(vPath)) {
-        SD_MMC.remove(vPath);
     }
 }
 
@@ -204,24 +177,6 @@ static const char* chineseDigits[] = {
     "上", "中", "下", "前", "后",
 };
 
-// ---- 误识别黑名单 ----
-static const char* blacklistKeywords[] = {
-    "第一个人", "第二个", "第三个", "第四天", "第五天",
-    "第六感", "第七感", "第八感",
-    "第一步", "第二步", "第三步",
-    "第一点", "第二点", "第三点",
-    "第一时间", "第二时间",
-    "第一眼", "第二眼",
-    "第一类", "第二类",
-    "第一层", "第二层",
-    "第一代", "第二代",
-    "第一印象", "第二印象",
-    "第一人称", "第二人称", "第三人称",
-    "第一视角", "第二视角", "第三视角",
-    "第一章节目", "第二章节目", "第三章节目",
-    "第一章回", "第二章回",
-};
-
 // ---- 英文章节前缀 ----
 static const char* chapterPrefixes[] = {
     "Chapter ", "CHAPTER ", "chapter ",
@@ -260,13 +215,6 @@ static bool containsArabicDigit(const String& line) {
 
 bool hasValidChapterNumber(const String& line) {
     return containsChineseDigit(line) || containsArabicDigit(line);
-}
-
-bool isInBlacklist(const String& line) {
-    for (auto kw : blacklistKeywords) {
-        if (line.indexOf(kw) >= 0) return true;
-    }
-    return false;
 }
 
 // ---- 纯数字章节 ----
@@ -380,10 +328,6 @@ static bool isDiChapterLine(const String& line, ChapterManager::ChapterLevel& ou
                     String between = line.substring(3, kwPos);  // "第"之后、标记字之前（跳过"第"的3字节）
                     between.trim();
 
-                    // 黑名单检查：只检查"第"与标记字之间的内容，不检查整行
-                    // 否则像"第1051章 踏出机械的第一步！"会被误杀（"第一步"是黑名单词但出现在标题中）
-                    if (isInBlacklist(between)) continue;
-
                     bool allDigitLike = true;
                     for (unsigned int bi = 0; bi < between.length(); ) {
                         unsigned char bc = (unsigned char)between[bi];
@@ -441,11 +385,7 @@ static bool isSpecialChapterLine(const String& line, ChapterManager::ChapterLeve
             if (marker.maxLen > 0 && line.length() > marker.maxLen) continue;
             String rest = line.substring(strlen(marker.keyword));
             rest.trim();
-            // 放宽后续内容长度限制：从15字改为30字，与 maxLen 配合（maxLen=20 已控制整行上限）
-            // 同时确保 rest 不为空（纯标记关键字单独成行也接受）
-            if (rest.length() > 30) continue;
             // 对"结局"等易误判的关键词：rest 包含句末标点 → 正文误识别
-            // 真实章节标题不会以"结局都不会有..."这样的句式开头
             if (rest.indexOf("。") >= 0 || rest.indexOf("！") >= 0 || rest.indexOf("？") >= 0) {
                 continue;
             }
@@ -660,13 +600,6 @@ static bool isNumericChapter(const String& line) {
     // 超过200的纯数字很可能是页码、年份或其他非章节内容
     if (num < 1 || num > 200) return false;
 
-    // 常见误识别黑名单：排除典型的非章节数字
-    // 年份（1900-2099）已在范围外，但补充常见误识别
-    const int falsePositiveNums[] = {100, 200, 365, 500, 1000};
-    for (auto fp : falsePositiveNums) {
-        if (num == fp) return false;
-    }
-
     return true;
 }
 
@@ -689,68 +622,22 @@ static bool isRomanNumeralChapter(const String& line) {
 }
 
 // ---- 误识别过滤 ----
-// 注意：line 在 isChapterLine 入口处已经 trim 过，此处收到的也是 trim 后的行
+// 注意：line 在 isChapterLineFiltered 入口处已经 trim 过，此处收到的也是 trim 后的行
 bool isLikelyFalsePositive(const String& line) {
-    if (isInBlacklist(line)) return true;
-    // 已 trim 后仍以"第"开头且超过60字符 → 误识别
     if (line.startsWith("第") && line.length() > 60) return true;
-    // 注意：必须用 String::indexOf(const String&) 匹配完整 UTF-8 字符，不能按字节遍历
-    // 仅对非"第X"格式的行过滤句末标点，因为"第X章"格式的标题可能包含感叹号/问号（如"第一章 震惊！"）
-    // 特殊章节标记（如"序章"、"楔子"等）也不应被句末标点过滤，因为它们是明确的章节标题
-    if (!line.startsWith("第") && !line.startsWith("序") && !line.startsWith("楔") &&
-        !line.startsWith("番") && !line.startsWith("外") && !line.startsWith("间") &&
-        !line.startsWith("尾") && !line.startsWith("终") && !line.startsWith("附") &&
-        !line.startsWith("预") && !line.startsWith("前") && !line.startsWith("引") &&
-        !line.startsWith("开") && !line.startsWith("导") && !line.startsWith("特") &&
-        !line.startsWith("后") && !line.startsWith("结")) {
-        if (line.indexOf("。") >= 0 || line.indexOf("！") >= 0 || line.indexOf("？") >= 0) {
-            CHLOG("FP: sentenceEnder in '%s'", line.c_str());
-            return true;
-        }
+
+    ChapterManager::ChapterLevel level;
+    bool explicitTitle = line.startsWith("第") || isSpecialChapterLine(line, level);
+    if (!explicitTitle) {
+        if (line.indexOf("。") >= 0 || line.indexOf("！") >= 0 || line.indexOf("？") >= 0) return true;
+        if (line.indexOf("「") >= 0 || line.indexOf("」") >= 0) return true;
     }
-    // 「」在章节标题中常见（如「樱花抄」），如果行以"第"开头则不过滤
-    if (line.indexOf("「") >= 0 || line.indexOf("」") >= 0) {
-        if (!line.startsWith("第")) {
-            CHLOG("FP: quotes in '%s'", line.c_str());
-            return true;
-        }
-    }
-    if (line.indexOf('"') >= 0 || line.indexOf('"') >= 0) {
-        CHLOG("FP: ascii quotes in '%s'", line.c_str());
-        return true;
-    }
+    if (line.indexOf('"') >= 0) return true;
     return false;
 }
 
 // ========== 主检测函数 ==========
 // 所有子检测函数都基于 trim 后的行，确保缩进不影响识别
-
-bool isChapterLine(const String& line) {
-    if (line.isEmpty()) return false;
-
-    // 先 trim 掉首尾空白，使缩进不影响 startsWith/indexOf 匹配
-    String trimmed = line;
-    trimmed.trim();
-    if (trimmed.isEmpty()) return false;
-
-    // 误识别过滤基于 trim 后的行
-    if (isLikelyFalsePositive(trimmed)) return false;
-
-    ChapterManager::ChapterLevel level;
-
-    // 按优先级检测（全部使用 trimmed）
-    if (isDividerLine(trimmed)) return true;
-    if (isDiChapterLine(trimmed, level)) return true;
-    if (isSpecialChapterLine(trimmed, level)) return true;
-    if (isEnglishChapterLine(trimmed)) return true;
-    if (isBracketChapterLine(trimmed)) return true;
-    if (isChineseReverseChapter(trimmed)) return true;
-    if (isDiOnlyChapter(trimmed)) return true;
-    if (isNumericChapter(trimmed)) return true;
-    if (isRomanNumeralChapter(trimmed)) return true;
-
-    return false;
-}
 
 // ---- 分类：返回该行所属的模式分组 ----
 static ChapterDetect::PatternGroup classifyLine(const String& trimmed) {
@@ -795,87 +682,6 @@ bool isChapterLineFiltered(const String& line, uint8_t allowedGroups) {
     return false;
 }
 
-// ---- 层级检测 ----
-ChapterManager::ChapterLevel detectLevel(const String& line) {
-    if (line.isEmpty()) return ChapterManager::ChapterLevel::UNKNOWN;
-    ChapterManager::ChapterLevel level;
-
-    if (isDividerLine(line)) return ChapterManager::ChapterLevel::DIVIDER;
-    if (isDiChapterLine(line, level)) return level;
-    if (isSpecialChapterLine(line, level)) return level;
-
-    if (isEnglishChapterLine(line)) {
-        if (line.startsWith("Chapter") || line.startsWith("CHAPTER") || line.startsWith("chapter") ||
-            line.startsWith("Ch ") || line.startsWith("CH ") || line.startsWith("ch "))
-            return ChapterManager::ChapterLevel::CHAPTER;
-        if (line.startsWith("Section") || line.startsWith("SECTION") || line.startsWith("section") ||
-            line.startsWith("Sec ") || line.startsWith("SEC "))
-            return ChapterManager::ChapterLevel::SECTION;
-        if (line.startsWith("Volume") || line.startsWith("VOLUME") || line.startsWith("volume") ||
-            line.startsWith("Vol ") || line.startsWith("VOL ") || line.startsWith("vol "))
-            return ChapterManager::ChapterLevel::VOLUME;
-        if (line.startsWith("Part") || line.startsWith("PART") || line.startsWith("part"))
-            return ChapterManager::ChapterLevel::PART;
-        if (line.startsWith("Act") || line.startsWith("ACT") || line.startsWith("act"))
-            return ChapterManager::ChapterLevel::ACT;
-        if (line.startsWith("Episode") || line.startsWith("EPISODE") || line.startsWith("episode") ||
-            line.startsWith("Ep ") || line.startsWith("EP ") || line.startsWith("ep "))
-            return ChapterManager::ChapterLevel::EPISODE;
-        if (line.startsWith("Book") || line.startsWith("BOOK") || line.startsWith("book"))
-            return ChapterManager::ChapterLevel::BOOK;
-        if (line.startsWith("Scene") || line.startsWith("SCENE") || line.startsWith("scene"))
-            return ChapterManager::ChapterLevel::SCENE;
-        return ChapterManager::ChapterLevel::CHAPTER_RAW;
-    }
-
-    if (isBracketChapterLine(line)) return ChapterManager::ChapterLevel::CHAPTER_RAW;
-    if (isChineseReverseChapter(line)) {
-        if (line.startsWith("章")) return ChapterManager::ChapterLevel::CHAPTER;
-        if (line.startsWith("节")) return ChapterManager::ChapterLevel::SECTION;
-        if (line.startsWith("回")) return ChapterManager::ChapterLevel::EPISODE;
-        if (line.startsWith("话")) return ChapterManager::ChapterLevel::ACT;
-        if (line.startsWith("卷")) return ChapterManager::ChapterLevel::VOLUME;
-        if (line.startsWith("部")) return ChapterManager::ChapterLevel::PART;
-        if (line.startsWith("篇")) return ChapterManager::ChapterLevel::PIECE;
-        if (line.startsWith("集")) return ChapterManager::ChapterLevel::COLLECTION;
-        if (line.startsWith("幕")) return ChapterManager::ChapterLevel::MOVEMENT;
-        if (line.startsWith("场")) return ChapterManager::ChapterLevel::SCENE;
-        return ChapterManager::ChapterLevel::CHAPTER;
-    }
-    if (isDiOnlyChapter(line)) return ChapterManager::ChapterLevel::CHAPTER_RAW;
-    if (isNumericChapter(line)) return ChapterManager::ChapterLevel::CHAPTER_RAW;
-    if (isRomanNumeralChapter(line)) return ChapterManager::ChapterLevel::CHAPTER_RAW;
-    return ChapterManager::ChapterLevel::UNKNOWN;
-}
-
-// ---- 层级深度 ----
-uint8_t getLevelDepth(ChapterManager::ChapterLevel level) {
-    switch (level) {
-        case ChapterManager::ChapterLevel::VOLUME:     return 0;
-        case ChapterManager::ChapterLevel::PART:       return 0;
-        case ChapterManager::ChapterLevel::BOOK:       return 0;
-        case ChapterManager::ChapterLevel::CHAPTER:    return 1;
-        case ChapterManager::ChapterLevel::EPISODE:    return 1;
-        case ChapterManager::ChapterLevel::COLLECTION: return 1;
-        case ChapterManager::ChapterLevel::PIECE:      return 1;
-        case ChapterManager::ChapterLevel::SECTION:    return 2;
-        case ChapterManager::ChapterLevel::ACT:        return 2;
-        case ChapterManager::ChapterLevel::MOVEMENT:   return 1;
-        case ChapterManager::ChapterLevel::SCENE:      return 2;
-        case ChapterManager::ChapterLevel::PROLOGUE:   return 0;
-        case ChapterManager::ChapterLevel::EPILOGUE:   return 0;
-        case ChapterManager::ChapterLevel::SIDE_STORY: return 0;
-        case ChapterManager::ChapterLevel::INTERLUDE:  return 1;
-        case ChapterManager::ChapterLevel::APPENDIX:   return 0;
-        case ChapterManager::ChapterLevel::PREVIEW:    return 0;
-        case ChapterManager::ChapterLevel::CHAPTER_RAW: return 1;
-        case ChapterManager::ChapterLevel::DIVIDER:    return 0;
-        case ChapterManager::ChapterLevel::SUBCHAPTER: return 2;
-        case ChapterManager::ChapterLevel::STORY:      return 0;
-        default: return 0;
-    }
-}
-
 // ---- 清理章节标题 ----
 String cleanChapterTitle(const String& line) {
     String title = line;
@@ -913,62 +719,6 @@ String cleanChapterTitle(const String& line) {
         title = Reader::utf8SafeSubstring(title, ChapterManager::MAX_TITLE_LEN - 3) + "...";
     }
     return title;
-}
-
-// ---- 嵌套行分类：一行多标记时取最细粒度 ----
-// 粒度优先级：数字越小越细
-static uint8_t getMarkerGranularity(ChapterManager::ChapterLevel level) {
-    switch (level) {
-        case ChapterManager::ChapterLevel::SECTION:    return 1;
-        case ChapterManager::ChapterLevel::ACT:        return 1;
-        case ChapterManager::ChapterLevel::SCENE:      return 1;
-        case ChapterManager::ChapterLevel::CHAPTER:    return 2;
-        case ChapterManager::ChapterLevel::EPISODE:    return 2;
-        case ChapterManager::ChapterLevel::COLLECTION: return 2;
-        case ChapterManager::ChapterLevel::PIECE:      return 2;
-        case ChapterManager::ChapterLevel::MOVEMENT:   return 2;
-        case ChapterManager::ChapterLevel::VOLUME:     return 3;
-        case ChapterManager::ChapterLevel::PART:       return 3;
-        case ChapterManager::ChapterLevel::BOOK:       return 3;
-        default: return 4;
-    }
-}
-
-static PatternGroup classifyLineFinest(const String& trimmed) {
-    if (!trimmed.startsWith("第")) {
-        return classifyLine(trimmed);
-    }
-
-    // 扫描所有标记字，找最细粒度
-    ChapterManager::ChapterLevel bestLevel = ChapterManager::ChapterLevel::UNKNOWN;
-    uint8_t bestGranularity = 255;
-
-    for (auto& marker : levelMarkers) {
-        if (marker.requirePrefix && trimmed.indexOf(marker.keyword) >= 0) {
-            if (trimmed.length() < marker.minLen) continue;
-            if (marker.maxLen > 0 && trimmed.length() > marker.maxLen) continue;
-            if (!hasValidChapterNumber(trimmed)) continue;
-
-            uint8_t g = getMarkerGranularity(marker.level);
-            if (g < bestGranularity) {
-                bestGranularity = g;
-                bestLevel = marker.level;
-            }
-        }
-    }
-
-    if (bestLevel == ChapterManager::ChapterLevel::UNKNOWN) {
-        return classifyLine(trimmed);
-    }
-
-    switch (bestLevel) {
-        case ChapterManager::ChapterLevel::VOLUME:
-        case ChapterManager::ChapterLevel::PART:
-        case ChapterManager::ChapterLevel::BOOK:
-            return PG_DI_VOLUME;
-        default:
-            return PG_DI_CHAPTER;
-    }
 }
 
 } // namespace ChapterDetect
@@ -1026,6 +776,22 @@ static String makeChapterTitle(uint32_t num) {
     return String("第") + toChineseNumber(num) + String("章");
 }
 
+uint32_t ChapterManager::writeFixedSegments(File &chFile, uint32_t fileSize) {
+    const uint32_t SEG_SIZE = 32768;
+    uint32_t numSegs = (fileSize + SEG_SIZE - 1) / SEG_SIZE;
+    for (uint32_t seg = 0; seg < numSegs; seg++) {
+        const uint32_t off = seg * SEG_SIZE;
+        String title = makeChapterTitle(seg + 1);
+        uint16_t tlen = title.length();
+        const uint32_t pz = 0;
+        chFile.write((uint8_t*)&pz, 4);
+        chFile.write((uint8_t*)&off, 4);
+        chFile.write((uint8_t*)&tlen, 2);
+        chFile.write((const uint8_t*)title.c_str(), tlen);
+    }
+    return numSegs;
+}
+
 // ========== 预扫描：检测主模式 ==========
 
 // 每组的统计信息
@@ -1072,26 +838,20 @@ static float getGroupWeight(ChapterDetect::PatternGroup pg) {
     }
 }
 
-// 去重率统计器（固定大小哈希表，避免动态分配）
-static const int UNIQUE_TABLE_SIZE = 512;
-static uint32_t uniqueTable[UNIQUE_TABLE_SIZE];
-static int uniqueTableCount = 0;
+// 每组独立的去重统计（单遍扫描）
+static const int UNIQUE_TABLE_SIZE = 64;
+static uint32_t uniqueTables[5][UNIQUE_TABLE_SIZE];
+static int uniqueCounts[5] = {};
 
-static void uniqueTableReset() { uniqueTableCount = 0; }
+static void uniqueTableReset() { memset(uniqueCounts, 0, sizeof(uniqueCounts)); }
 
-static void uniqueTableAdd(uint32_t val) {
-    // 简单线性探测哈希表
-    if (uniqueTableCount >= UNIQUE_TABLE_SIZE - 1) return;
-    uint32_t idx = val % UNIQUE_TABLE_SIZE;
-    for (int i = 0; i < UNIQUE_TABLE_SIZE; i++) {
-        int slot = (idx + i) % UNIQUE_TABLE_SIZE;
-        if (uniqueTable[slot] == 0) {
-            uniqueTable[slot] = val;
-            uniqueTableCount++;
-            return;
-        }
-        if (uniqueTable[slot] == val) return;  // 已存在
+static void uniqueTableAdd(int gi, uint32_t val) {
+    int &count = uniqueCounts[gi];
+    if (count >= UNIQUE_TABLE_SIZE) return;
+    for (int i = 0; i < count; i++) {
+        if (uniqueTables[gi][i] == val) return;
     }
+    uniqueTables[gi][count++] = val;
 }
 
 uint8_t ChapterManager::detectPrimaryPattern(std::function<void(int, int)> progressCb) {
@@ -1101,14 +861,11 @@ uint8_t ChapterManager::detectPrimaryPattern(std::function<void(int, int)> progr
     const uint32_t PRESCAN_SIZE = 512 * 1024;
     uint32_t scanLimit = (fileSize < PRESCAN_SIZE) ? fileSize : PRESCAN_SIZE;
 
-    // 分配预扫描缓冲区
+    // 分配预扫描缓冲区（分配失败则不过滤）
     uint8_t *buf = (uint8_t*)heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    if (!buf) return ChapterDetect::PG_ALL;
     size_t bufSize = SCAN_BUF_SIZE;
-    if (!buf) {
-        buf = (uint8_t*)malloc(SCAN_BUF_SIZE / 4);
-        bufSize = SCAN_BUF_SIZE / 4;
-    }
-    if (!buf) return ChapterDetect::PG_ALL;  // 分配失败，不过滤
+    uniqueTableReset();
 
     // 分组计数器
     PatternStat stats[6] = {};  // 索引 0-5 对应 PG_NONE 到 PG_DIVIDER
@@ -1145,17 +902,9 @@ uint8_t ChapterManager::detectPrimaryPattern(std::function<void(int, int)> progr
                     if (grp == ChapterDetect::PG_DIVIDER) {
                         dividerCount++;
                     } else if (grp != ChapterDetect::PG_NONE) {
-                        int gi = __builtin_ctz(grp);  // 位索引
+                        int gi = __builtin_ctz(grp);
                         stats[gi].count++;
-
-                        uint32_t chNum = extractChapterNumber(cleanLine);
-                        // 每组独立的去重表：用 gi 做偏移
-                        // 简化：用全局表但每次换组时不好重置
-                        // 这里直接统计 uniqueNum 用简单方式：记录到小数组
-                        if (stats[gi].count <= 256) {
-                            // 用 count 作为粗略 uniqueNum，后续修正
-                            stats[gi].uniqueNum = stats[gi].count;
-                        }
+                        uniqueTableAdd(gi, extractChapterNumber(cleanLine));
                     }
                 }
                 lineBuf = "";
@@ -1178,64 +927,8 @@ uint8_t ChapterManager::detectPrimaryPattern(std::function<void(int, int)> progr
     if (progressCb) progressCb((int)scanLimit, (int)scanLimit);
 
     free(buf);
-    buf = nullptr;
-
-    // 为了精确计算 uniqueNum，对每个高命中组做第二遍快速扫描（只扫描有命中的组）
-    // 优化：如果某组 count <= 1，uniqueNum = count，不需要第二遍
-    // 如果某组 count > 1，用哈希表精确去重
-    for (int gi = 0; gi < 5; gi++) {  // 0-4，跳过 PG_DIVIDER(5)
-        if (stats[gi].count <= 1) {
-            stats[gi].uniqueNum = stats[gi].count;
-            continue;
-        }
-
-        // 第二遍：只统计该组的 uniqueNum
-        uniqueTableReset();
-        file->seek(0);
-        filePos = 0;
-        lineBuf.reserve(128);
-
-        while (filePos < scanLimit) {
-            size_t toRead = bufSize;
-            if (toRead > scanLimit - filePos) toRead = scanLimit - filePos;
-            // 重新分配 buf（第一遍已 free）
-            buf = (uint8_t*)heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_SPIRAM);
-            if (!buf) buf = (uint8_t*)malloc(SCAN_BUF_SIZE / 4);
-            if (!buf) break;
-            size_t bytesRead = file->read(buf, toRead);
-            if (bytesRead == 0) { free(buf); buf = nullptr; break; }
-
-            const uint8_t *p = buf;
-            const uint8_t *end = buf + bytesRead;
-            uint32_t localPos = filePos;
-
-            while (p < end && localPos < scanLimit) {
-                if (*p == '\n' || *p == '\r') {
-                    if (lineBuf.length() > 0) {
-                        String cleanLine = ChapterDetect::cleanChapterTitle(lineBuf);
-                        if (!ChapterDetect::isLikelyFalsePositive(cleanLine)) {
-                            ChapterDetect::PatternGroup grp = ChapterDetect::classifyLine(cleanLine);
-                            if (grp == (ChapterDetect::PatternGroup)(1 << gi)) {
-                                uint32_t chNum = extractChapterNumber(cleanLine);
-                                uniqueTableAdd(chNum);
-                            }
-                        }
-                    }
-                    lineBuf = "";
-                    if (*p == '\r') { p++; localPos++; if (p < end && *p == '\n') { p++; localPos++; } }
-                    else { p++; localPos++; }
-                    continue;
-                }
-                lineBuf += (char)(*p);
-                p++; localPos++;
-            }
-            filePos = localPos;
-            free(buf);
-            buf = nullptr;
-            vTaskDelay(0);
-        }
-        lineBuf = "";
-        stats[gi].uniqueNum = uniqueTableCount;
+    for (int gi = 0; gi < 5; gi++) {
+        stats[gi].uniqueNum = uniqueCounts[gi];
     }
 
     // 计算评分
@@ -1312,26 +1005,15 @@ bool ChapterManager::buildCache(std::function<void(int, int, int)> progressCb) {
     bool twdtSubscribed = (esp_task_wdt_status(NULL) == ESP_OK);
     if (twdtSubscribed) esp_task_wdt_delete(NULL);
 
-    bool bufIsPSRAM = true;
     uint8_t *buf = (uint8_t*)heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!buf) {
-        bufIsPSRAM = false;
-        buf = (uint8_t*)malloc(SCAN_BUF_SIZE / 4);
-        if (!buf) {
-            BKLOG("CM.buildCache: buf alloc FAILED");
-            if (twdtSubscribed) esp_task_wdt_add(NULL);
-            return false;
-        }
+        BKLOG("CM.buildCache: buf alloc FAILED");
+        if (twdtSubscribed) esp_task_wdt_add(NULL);
+        return false;
     }
-    size_t bufSize = bufIsPSRAM ? SCAN_BUF_SIZE : (SCAN_BUF_SIZE / 4);
-    BKLOG("CM.buildCache: bufSize=%u psram=%d", (unsigned)bufSize, bufIsPSRAM);
-
+    const size_t bufSize = SCAN_BUF_SIZE;
     auto freeBuf = [&]() {
-        if (buf) {
-            if (bufIsPSRAM) heap_caps_free(buf);
-            else free(buf);
-            buf = nullptr;
-        }
+        if (buf) { heap_caps_free(buf); buf = nullptr; }
     };
 
     String chPath = cachePath();
@@ -1371,20 +1053,16 @@ bool ChapterManager::buildCache(std::function<void(int, int, int)> progressCb) {
         }
         uint16_t tlen = safeTitle.length();
 
+        char fallback[16];
+        const char *titlePtr = safeTitle.c_str();
         if (tlen == 0) {
-            char fallback[16];
             tlen = snprintf(fallback, sizeof(fallback), "第%lu章", (unsigned long)(chIdx + 1));
-            if (tlen >= sizeof(fallback)) tlen = sizeof(fallback) - 1;
-            chFile.write((uint8_t*)&pageIdxZero, 4);
-            chFile.write((uint8_t*)&off, 4);
-            chFile.write((uint8_t*)&tlen, 2);
-            chFile.write((const uint8_t*)fallback, tlen);
-        } else {
-            chFile.write((uint8_t*)&pageIdxZero, 4);
-            chFile.write((uint8_t*)&off, 4);
-            chFile.write((uint8_t*)&tlen, 2);
-            chFile.write((const uint8_t*)safeTitle.c_str(), tlen);
+            titlePtr = fallback;
         }
+        chFile.write((uint8_t*)&pageIdxZero, 4);
+        chFile.write((uint8_t*)&off, 4);
+        chFile.write((uint8_t*)&tlen, 2);
+        chFile.write((const uint8_t*)titlePtr, tlen);
     };
 
     // ---- 统一进度尺度：prescan + full scan ----
@@ -1406,19 +1084,7 @@ bool ChapterManager::buildCache(std::function<void(int, int, int)> progressCb) {
             chFile.seek(0);
             chFile.write((uint8_t*)&placeholder2, 4);
 
-            const uint32_t SEG_SIZE = 32768;
-            uint32_t numSegs = (fileSize + SEG_SIZE - 1) / SEG_SIZE;
-            if (numSegs == 0) numSegs = 1;
-            for (uint32_t seg = 0; seg < numSegs; seg++) {
-                uint32_t off = seg * SEG_SIZE;
-                String title = makeChapterTitle(seg + 1);
-                uint16_t tlen = title.length();
-                const uint32_t pz = 0;
-                chFile.write((uint8_t*)&pz, 4);
-                chFile.write((uint8_t*)&off, 4);
-                chFile.write((uint8_t*)&tlen, 2);
-                chFile.write((const uint8_t*)title.c_str(), tlen);
-            }
+            uint32_t numSegs = writeFixedSegments(chFile, fileSize);
             chFile.seek(0);
             chFile.write((uint8_t*)&numSegs, 4);
             chFile.close();
@@ -1516,25 +1182,12 @@ bool ChapterManager::buildCache(std::function<void(int, int, int)> progressCb) {
     // 触发无章节模式：0 章，或平均每章 > 512KB（章节密度过低，无导航价值）
     const uint32_t AVG_CHAPTER_THRESHOLD = 512 * 1024;
     bool noChapterMode = (chapterCountWritten == 0) ||
-        (chapterCountWritten > 0 && fileSize / chapterCountWritten > AVG_CHAPTER_THRESHOLD);
+        (fileSize / chapterCountWritten > AVG_CHAPTER_THRESHOLD);
 
     if (noChapterMode) {
-        // 按 32KB 分段，生成"第一章""第二章"...
-        if (chapterCountWritten > 0) {
-            // 丢弃密度不足的章节，回退到条目区起始位置重新写入
-            chFile.seek(4);
-            chapterCountWritten = 0;
-        }
+        chFile.seek(4);
         firstChapterOffset = 0;
-        const uint32_t SEG_SIZE = 32768;
-        uint32_t numSegs = (fileSize + SEG_SIZE - 1) / SEG_SIZE;
-        if (numSegs == 0) numSegs = 1;
-        for (uint32_t seg = 0; seg < numSegs; seg++) {
-            uint32_t off = seg * SEG_SIZE;
-            String title = makeChapterTitle(seg + 1);
-            writeEntry(seg, off, title);
-            chapterCountWritten++;
-        }
+        chapterCountWritten = writeFixedSegments(chFile, fileSize);
     }
 
     chFile.seek(0);
@@ -1612,7 +1265,7 @@ ChapterManager::ChapterInfo ChapterManager::getInfo(uint32_t chapterIndex) {
     // 否则从头遍历
     // 新格式每条目：pageIndex(4B) + offset(4B) + titleLen(2B) + title(变长) = ENTRY_HEADER_SIZE + titleLen
     uint32_t pos;
-    if (internalIdx == getInfoLastIndex + 1 && getInfoLastPos > 0) {
+    if (hasInfoCache && internalIdx == getInfoLastIndex + 1) {
         pos = getInfoLastPos;
     } else {
         pos = 4;
@@ -1649,6 +1302,7 @@ ChapterManager::ChapterInfo ChapterManager::getInfo(uint32_t chapterIndex) {
     }
 
     // 更新位置缓存
+    hasInfoCache = true;
     getInfoLastIndex = internalIdx;
     getInfoLastPos = pos + ENTRY_HEADER_SIZE + tLen;
 
@@ -1705,7 +1359,7 @@ uint32_t ChapterManager::getInfoBatch(uint32_t startIndex, ChapterInfo* outInfos
 
     uint32_t pos = 4;
     if (internalStart > 0) {
-        if (internalStart == getInfoLastIndex + 1 && getInfoLastPos > 0) {
+        if (hasInfoCache && internalStart == getInfoLastIndex + 1) {
             pos = getInfoLastPos;
         } else {
             for (uint32_t i = 0; i < internalStart; i++) {
@@ -1749,6 +1403,7 @@ uint32_t ChapterManager::getInfoBatch(uint32_t startIndex, ChapterInfo* outInfos
     }
 
     if (internalCnt > 0) {
+        hasInfoCache = true;
         getInfoLastIndex = internalStart + internalCnt - 1;
         getInfoLastPos = pos;
     }
@@ -1801,90 +1456,6 @@ uint32_t ChapterManager::getChapterOffset(uint32_t chapterIndex) {
     return getInfo(chapterIndex).offset;
 }
 
-uint32_t ChapterManager::getChapterPageIndex(uint32_t chapterIndex) {
-    uint32_t cnt = getCount();
-    if (chapterIndex >= cnt) return 0xFFFFFFFF;
-
-    if (hasPrologue && chapterIndex == 0) return 0;
-
-    uint32_t internalIdx = hasPrologue ? chapterIndex - 1 : chapterIndex;
-
-    if (entriesLoaded && internalIdx < entries.size()) {
-        return entries[internalIdx].pageIndex;
-    }
-
-    // 未加载 PSRAM：从缓存文件读取
-    String path = cachePath();
-    if (path.isEmpty()) return 0xFFFFFFFF;
-    File chFile = SD_MMC.open(path, FILE_READ);
-    if (!chFile) return 0xFFFFFFFF;
-
-    // 定位到指定条目
-    uint32_t pos = 4;
-    for (uint32_t i = 0; i < internalIdx; i++) {
-        if (pos + ENTRY_HEADER_SIZE > (uint32_t)chFile.size()) { chFile.close(); return 0xFFFFFFFF; }
-        chFile.seek(pos);
-        uint32_t pageIdx, off;
-        uint16_t tLen;
-        if (chFile.read((uint8_t*)&pageIdx, 4) != 4) { chFile.close(); return 0xFFFFFFFF; }
-        if (chFile.read((uint8_t*)&off, 4) != 4) { chFile.close(); return 0xFFFFFFFF; }
-        if (chFile.read((uint8_t*)&tLen, 2) != 2) { chFile.close(); return 0xFFFFFFFF; }
-        if (tLen > 128 || (uint32_t)chFile.size() < pos + ENTRY_HEADER_SIZE + tLen) { chFile.close(); return 0xFFFFFFFF; }
-        pos = pos + ENTRY_HEADER_SIZE + tLen;
-    }
-
-    chFile.seek(pos);
-    uint32_t pageIdx;
-    if (chFile.read((uint8_t*)&pageIdx, 4) != 4) { chFile.close(); return 0xFFFFFFFF; }
-    chFile.close();
-    return pageIdx;
-}
-
-// ========== 增强查询接口 ==========
-
-ChapterManager::ChapterLevel ChapterManager::getChapterLevel(uint32_t chapterIndex) {
-    ChapterInfo info = getInfo(chapterIndex);
-    if (info.title.isEmpty()) return ChapterLevel::UNKNOWN;
-    return ChapterDetect::detectLevel(info.title);
-}
-
-bool ChapterManager::getLevelRange(ChapterLevel level, uint32_t& outStartIndex, uint32_t& outCount) {
-    uint32_t cnt = chapterCount > 0 ? chapterCount : 0;
-    if (cnt == 0) {
-        String path = cachePath();
-        if (path.isEmpty() || !SD_MMC.exists(path)) return false;
-        File f = SD_MMC.open(path, FILE_READ);
-        if (!f) return false;
-        f.read((uint8_t*)&cnt, 4);
-        f.close();
-    }
-    if (cnt == 0) return false;
-
-    outStartIndex = 0;
-    outCount = 0;
-    bool found = false;
-
-    for (uint32_t i = 0; i < cnt; i++) {
-        ChapterInfo info = getInfo(i);
-        if (info.title.isEmpty()) continue;
-
-        ChapterLevel lvl = ChapterDetect::detectLevel(info.title);
-        if (lvl == level) {
-            if (!found) {
-                outStartIndex = i;
-                found = true;
-            }
-            outCount++;
-        }
-    }
-    return found;
-}
-
-uint8_t ChapterManager::getChapterDepth(uint32_t chapterIndex) {
-    ChapterLevel level = getChapterLevel(chapterIndex);
-    return ChapterDetect::getLevelDepth(level);
-}
-
 // ========== PSRAM 管理 ==========
 
 bool ChapterManager::loadToPSRAM() {
@@ -1909,17 +1480,14 @@ bool ChapterManager::loadToPSRAM() {
     size_t psramFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     BKLOG("CM.loadToPSRAM: needed=%u psramFree=%u", (unsigned)needed, (unsigned)psramFree);
 
-    if (psramFree < needed + (256 * 1024)) {
-        CHLOG("loadToPSRAM: PSRAM insufficient (%u free, need %u)", psramFree, (unsigned)needed);
-        BKLOG("CM.loadToPSRAM: PSRAM insufficient -> FAIL");
+    if (psramFree < needed) {
+        BKLOG("CM.loadToPSRAM: PSRAM insufficient (%u free, need %u)",
+              (unsigned)psramFree, (unsigned)needed);
         chapterCount = chCount;
         chFile.close();
         return false;
     }
 
-    // 使用 reserve() + push_back() 模式替代 resize()，确保分配失败能被正确检测
-    // resize() 在分配器返回 nullptr 时可能静默 fallback 到 DRAM，无法捕获
-    // 直接 reserve，分配器返回 nullptr 时 capacity() 不会增长，后续检查能正确捕获
     entries.reserve(chCount);
     if (entries.capacity() < chCount) {
         CHLOG("loadToPSRAM: reserve FAILED for %u entries", chCount);
@@ -1971,9 +1539,8 @@ bool ChapterManager::loadToPSRAM() {
         chapterCount = chCount;
         // 检测是否需要序章：第一个章节偏移 > 0 表示前面有前言内容
         if (chCount > 0 && entries[0].offset > 0) hasPrologue = true;
-        // PSRAM 加载成功后，getInfo 位置缓存不再需要（后续走内存路径）
-        // 使用 0xFFFFFFFE 避免与 internalIdx==0 的首次读取发生 uint32_t 溢出误匹配
-        getInfoLastIndex = 0xFFFFFFFE;
+        hasInfoCache = false;
+        getInfoLastIndex = 0;
         getInfoLastPos = 0;
         CHLOG("loadToPSRAM: %lu chapters loaded (%u bytes)", chCount, (unsigned)needed);
         BKLOG("CM.loadToPSRAM: OK %lu chapters hasPrologue=%d", chCount, hasPrologue);
@@ -1990,85 +1557,8 @@ void ChapterManager::releasePSRAM() {
     entries.clear();
     entries.shrink_to_fit();
     entriesLoaded = false;
-    // PSRAM 释放后，getInfo 位置缓存不再有效
-    // 注意：不能设为 0xFFFFFFFF，因为 getInfo(0) 时 internalIdx==0，
-    // 而 0xFFFFFFFF + 1 == 0（uint32_t 溢出），会误命中"连续读取"分支
-    // 并使用 getInfoLastPos=0（错误，正确起始是 4）
-    // 使用 0xFFFFFFFE 让 internalIdx == getInfoLastIndex + 1 永远不成立
-    getInfoLastIndex = 0xFFFFFFFE;
+    hasInfoCache = false;
+    getInfoLastIndex = 0;
     getInfoLastPos = 0;
 }
 
-// ========== 内部方法 ==========
-
-String ChapterManager::readTitleFromFile(uint32_t offset, uint16_t titleLen) {
-    if (!file || !(*file) || titleLen == 0 || titleLen > 128) return "";
-    file->seek(offset);
-    char buf[129];
-    size_t toRead = (titleLen < 128) ? titleLen : 128;
-    size_t n = file->read((uint8_t*)buf, toRead);
-    if (n > 0) {
-        buf[n] = 0;
-        String s(buf);
-        int nl = s.indexOf('\n');
-        if (nl >= 0) s = s.substring(0, nl);
-        nl = s.indexOf('\r');
-        if (nl >= 0) s = s.substring(0, nl);
-        s.trim();
-        return s;
-    }
-    return "";
-}
-
-bool ChapterManager::readEntryFromFile(uint32_t chapterIndex, ChapterEntry& entry) {
-    String path = cachePath();
-    if (path.isEmpty()) return false;
-    File f = SD_MMC.open(path, FILE_READ);
-    if (!f) return false;
-
-    uint32_t pos = 4;
-    for (uint32_t i = 0; i < chapterIndex; i++) {
-        if (pos + ENTRY_HEADER_SIZE > (uint32_t)f.size()) { f.close(); return false; }
-        f.seek(pos);
-        uint32_t pageIdx, off;
-        uint16_t tLen;
-        if (f.read((uint8_t*)&pageIdx, 4) != 4) { f.close(); return false; }
-        if (f.read((uint8_t*)&off, 4) != 4) { f.close(); return false; }
-        if (f.read((uint8_t*)&tLen, 2) != 2) { f.close(); return false; }
-        if (tLen > 128 || (uint32_t)f.size() < pos + ENTRY_HEADER_SIZE + tLen) { f.close(); return false; }
-        pos = pos + ENTRY_HEADER_SIZE + tLen;
-    }
-
-    f.seek(pos);
-    if (f.read((uint8_t*)&entry.pageIndex, 4) != 4) { f.close(); return false; }
-    if (f.read((uint8_t*)&entry.offset, 4) != 4) { f.close(); return false; }
-    if (f.read((uint8_t*)&entry.titleLen, 2) != 2) { f.close(); return false; }
-    f.close();
-    return true;
-}
-
-// 旧格式读取（兼容旧缓存，不含 pageIndex）
-bool ChapterManager::readEntryFromFileOld(uint32_t chapterIndex, ChapterEntry& entry) {
-    String path = cachePath();
-    if (path.isEmpty()) return false;
-    File f = SD_MMC.open(path, FILE_READ);
-    if (!f) return false;
-
-    uint32_t pos = 4;
-    for (uint32_t i = 0; i < chapterIndex; i++) {
-        if (pos + 6 >= (uint32_t)f.size()) { f.close(); return false; }
-        f.seek(pos);
-        uint32_t off;
-        uint16_t tLen;
-        if (f.read((uint8_t*)&off, 4) != 4) { f.close(); return false; }
-        if (f.read((uint8_t*)&tLen, 2) != 2) { f.close(); return false; }
-        pos = pos + 6 + tLen;
-    }
-
-    f.seek(pos);
-    entry.pageIndex = 0xFFFFFFFF;
-    if (f.read((uint8_t*)&entry.offset, 4) != 4) { f.close(); return false; }
-    if (f.read((uint8_t*)&entry.titleLen, 2) != 2) { f.close(); return false; }
-    f.close();
-    return true;
-}

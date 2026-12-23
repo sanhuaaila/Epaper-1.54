@@ -14,7 +14,6 @@
 #define TOP_MARGIN     5
 #define BOTTOM_MARGIN  5
 // 字体行高自动从 APP_FONT.line_height 读取，无需手动配置
-// 字体无效时回退到 FONT_FALLBACK_LINE_HEIGHT（基于屏幕高度自动计算，见下文）
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 
@@ -51,17 +50,10 @@ extern const lv_font_t siyuan_hei_17;
 #define CHAPTERS_PER_GROUP 30
 
 // ========== 阅读器参数 ==========
-// 字体未加载/无效时的回退行高：基于屏幕高度自动估算（约屏幕高度的 1/10）
-// 200px 屏幕 → 20px，400px 屏幕 → 40px，保证任何屏幕尺寸下 UI 可用
-#define FONT_FALLBACK_LINE_HEIGHT  (SCREEN_HEIGHT / 10)
-// 字符宽度回退值：CJK 约为行高一半
-#define FONT_FALLBACK_CHAR_WIDTH   (FONT_FALLBACK_LINE_HEIGHT / 2)
 // 自动保存间隔（毫秒）
 #define AUTOSAVE_INTERVAL_MS  60000
 // 预渲染触发阈值（距章首/章尾剩余页数）
 #define PRERENDER_THRESHOLD   2
-// PSRAM 余量阈值（字节），低于此值拒绝分配新缓存
-#define PSRAM_HEADROOM_BYTES  (16 * 1024)
 
 // ========== 音乐播放器 ==========
 // 音量步进与上下限
@@ -80,10 +72,7 @@ extern const lv_font_t siyuan_hei_17;
 // CPU 频率（MHz）
 #define CPU_FREQ_HIGH_MHZ  240
 #define CPU_FREQ_LOW_MHZ   80
-// 电池电压合理范围（V）
-#define BAT_VOLTAGE_MIN    2.5f
-#define BAT_VOLTAGE_MAX    5.0f
-// 默认音量（缓存读取失败时）
+// 默认音量
 #define DEFAULT_VOLUME     80
 
 // ========== 业务限制 ==========

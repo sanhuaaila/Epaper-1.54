@@ -17,7 +17,6 @@
 // 200px 屏幕：(190-10)/8+1=24 行，400px 屏幕：(400-10)/8+1=50 行
 // 确保任何合理字体配置下 pageLines 都不会被 clamp 到此上限
 #define MAX_PAGE_LINES       ((SCREEN_HEIGHT - TOP_MARGIN - BOTTOM_MARGIN) / 8 + 1)
-#define SAFETY_MARGIN_RATIO  0.02f   // 安全余量比例（maxLineWidth 的 2.0%，约 4px）
 
 // ========== 自定义 PSRAM 分配器（强制从 SPI PSRAM 分配） ==========
 template <typename T>
@@ -65,7 +64,7 @@ public:
     ~Reader();
 
     // ========== 打开/关闭 ==========
-    // font 行高自动从 font->line_height 读取，无需手动传入回退值
+    // font 行高自动从 font->line_height 读取
     bool open(const String &path, const lv_font_t *font,
               int screenWidth, int screenHeight,
               int leftMargin, int rightMargin, int topMargin, int bottomMargin,
@@ -80,7 +79,6 @@ public:
     bool jumpToOffset(uint32_t byteOffset);
 
     // ========== 缓存管理 ==========
-    void removeCacheDir();
     static void removeCacheByBookPath(const String& bookPath);
 
     // 从完整路径提取干净书名（去除目录前缀和扩展名，转义特殊字符）
@@ -98,10 +96,9 @@ public:
 
     const CachedPage* getCurrentCachedPage() const;
 
-    // 运行时测量的排版参数（供显示层使用，open() 之前返回回退值）
-    // 字体无效时回退到 FONT_FALLBACK_LINE_HEIGHT（基于屏幕高度自动计算）
-    int getPageLines()     const { return pageLines > 0 ? pageLines : maxPageHeight / FONT_FALLBACK_LINE_HEIGHT; }
-    int getFontLineHeight() const { return fontLineHeight > 0 ? fontLineHeight : FONT_FALLBACK_LINE_HEIGHT; }
+    // 运行时测量的排版参数（供显示层使用，与排版限宽同源）
+    int getPageLines()     const { return pageLines; }
+    int getFontLineHeight() const { return fontLineHeight; }
 
     // 查询缩进字符串的实际像素宽度（运行时从字体测量，消除硬编码）
     int getIndentWidth() const;
@@ -127,13 +124,7 @@ private:
     };
     PageLayoutResult layoutPage(uint32_t startOffset, bool startWithIndent = false,
                                   uint32_t chapterEndOff = 0);
-    uint16_t getCharWidth(uint32_t charCode, const lv_font_t *f) const;
-    int getSafetyMargin() const {
-        // 保证至少 1px：小屏幕（maxLineWidth < 25）时 2% 不足 1px，
-        // 无安全余量时 getCharWidth 的微小偏差会导致渲染超出 labelW
-        int m = (int)(maxLineWidth * SAFETY_MARGIN_RATIO + 0.5f);
-        return (m < 1) ? 1 : m;
-    }
+    uint16_t getCharWidth(uint32_t charCode) const;
 
     // ========== 行首/行尾禁则 ==========
     static bool isLineStartProhibited(uint32_t charCode);
@@ -172,6 +163,9 @@ private:
     void initChapterCache(uint32_t centerIdx);
     int  renderChapterToCache(int slot, uint32_t chapterIndex);
     int  renderToPreBuffer(uint32_t chapterIndex);
+    int  renderChapter(ChapterTextCache& dest, uint32_t chapterIndex, bool useSdCache);
+    static CachedPage makeEmptyPage(uint32_t startOffset);
+    void releasePreRenderBuf();
     void shiftCacheForward();
     void shiftCacheBackward();
     void releaseChapterCache(int slot);
@@ -201,7 +195,6 @@ private:
     const lv_font_t *font = nullptr;
     int maxLineWidth = 0;
     int maxPageHeight = 0;
-    // lineHeight 成员已移除：行高直接从 font->line_height 读取，回退值 24 硬编码在 getFontLineHeight() 中
     int pageLines = 0;         // 实际可容纳行数，open() 中根据字体测量
     int fontLineHeight = 0;    // 字体行高，open() 中从 font->line_height 读取
 

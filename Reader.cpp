@@ -2,6 +2,7 @@
 #include "user_config.h"
 #include "esp_task_wdt.h"
 #include <utility>
+#include <cassert>
 
 // ========== 调试宏 ==========
 #define READER_DEBUG 0
@@ -23,7 +24,17 @@
 #define BUILD_BUF_SIZE      (128 * 1024)
 #define MAX_OUT_TEXT_LEN    8192
 #define JUSTIFY_MIN_RATIO   0.6f    // 行宽低于此比例不参与两端对齐
-// MAX_PAGE_LINES_VAL 已移除：直接使用 Reader.h 中的 MAX_PAGE_LINES（自动计算）
+
+namespace {
+    // 组合附加符号：附加到前一字形渲染（如 e + U+0301 = é），不单独占宽
+    inline bool isCombiningChar(uint32_t code) {
+        return (code >= 0x0300 && code <= 0x036F) ||
+               (code >= 0x1AB0 && code <= 0x1AFF) ||
+               (code >= 0x1DC0 && code <= 0x1DFF) ||
+               (code >= 0x20D0 && code <= 0x20FF) ||
+               (code >= 0xFE20 && code <= 0xFE2F);
+    }
+}
 
 // ========== 辅助函数 ==========
 
@@ -136,29 +147,13 @@ uint16_t Reader::pullBackLastChar(String& outText, int lineStartPos,
     // ASCII 不拉回
     if (charLen == 1 && code < 0x80) return 0;
 
-    // 组合附加符号（U+0300-U+036F 等）不拉回：
-    // 组合符号本身宽度为 0，会附加到前一字形渲染（如 e + U+0301 = é）。
-    // 若拉回组合符号，下一行行首会孤立出现组合符号（无基字可附加，渲染为方块）。
-    // 保持组合符号在当前行末，附加到前一字形是唯一正确的处理。
-    auto isCombiningChar = [](uint32_t c) {
-        return (c >= 0x0300 && c <= 0x036F) ||
-               (c >= 0x1AB0 && c <= 0x1AFF) ||
-               (c >= 0x1DC0 && c <= 0x1DFF) ||
-               (c >= 0x20D0 && c <= 0x20FF) ||
-               (c >= 0xFE20 && c <= 0xFE2F);
-    };
-    if (isCombiningChar(code)) {
-        pulledByteLen = 0;
-        return 0;
-    }
+    // 组合附加符号不拉回：下一行行首无基字可附加，会渲染为孤立符号
+    if (isCombiningChar(code)) return 0;
 
     // 行尾禁则字符不拉回
-    if (isLineEndProhibited(code)) {
-        pulledByteLen = 0;
-        return 0;
-    }
+    if (isLineEndProhibited(code)) return 0;
 
-    uint16_t cw = getCharWidth(code, font);
+    uint16_t cw = getCharWidth(code);
 
     // 拷贝字符字节
     memcpy(pulledBytes, outText.c_str() + charStart, charLen);
@@ -182,11 +177,8 @@ uint8_t Reader::calcLetterSpace(int linePixelWidth, int lineCharCount,
     if (remaining <= 0) return 0;
 
     int gaps = lineCharCount - 1;
-    int space = remaining / gaps;
-    // uint8_t 溢出保护：remaining 很大且 gaps=1 时 space 可能 > 255，
-    // 被截断后会导致两端对齐行宽超过 maxWidth（内容被 CLIP 裁剪）
-    if (space > 255) space = 255;
-    return (uint8_t)space;
+    // maxLineWidth 为屏幕可用宽度（200px 屏约 176px），remaining < maxLineWidth < 255
+    return (uint8_t)(remaining / gaps);
 }
 
 // ========== 构造/析构 ==========
@@ -198,37 +190,16 @@ Reader::Reader()
 
 Reader::~Reader() { close(); }
 
-// ========== LVGL 字符宽度查询（uint16_t，含 box_w 回退） ==========
+// ========== LVGL 字符宽度查询（与显示层 lv_txt_get_size 同源：adv_w） ==========
 
-uint16_t Reader::getCharWidth(uint32_t code, const lv_font_t *f) const {
-    // 字体无效时的回退：基于已知的 fontLineHeight 估算
-    if (!f) {
-        int est = (fontLineHeight > 0) ? (fontLineHeight / 2) : FONT_FALLBACK_CHAR_WIDTH;
-        return (code < 0x80) ? (est / 2) : est;
-    }
-
-    // 一律查询字体获取真实 glyph 宽度，不做 ASCII 快速路径
-    // 否则特殊字符（如 \ | ~ @ 等）可能宽度不同，导致行宽计算偏差、末字被裁
+uint16_t Reader::getCharWidth(uint32_t code) const {
     lv_font_glyph_dsc_t dsc;
-    if (lv_font_get_glyph_dsc(f, &dsc, code, 0)) {
-        uint16_t adv  = dsc.adv_w;
-        uint16_t boxW = dsc.box_w;
-        uint16_t w = (adv > boxW) ? adv : boxW;
-        if (w > 0) return w;
-    }
-    // 字体中缺失的字形回退值：基于字体行高估算（适配任意字体）
-    // CJK 字符通常约为行高的一半，ASCII 约为行高的 1/4
-    int est = (f->line_height > 0) ? (f->line_height / 2) : FONT_FALLBACK_CHAR_WIDTH;
-    return (code < 0x80) ? (est / 2) : est;
+    return lv_font_get_glyph_dsc(font, &dsc, code, 0) ? dsc.adv_w : 0;
 }
 
 // 缩进字符串（2 个 U+3000 全角空格）的实际像素宽度
-// 运行时从字体测量，消除对 "14px × 2" 的硬编码假设，适配任意字体
 int Reader::getIndentWidth() const {
-    const uint32_t IDEOGRAPHIC_SPACE = 0x3000;
-    int single = getCharWidth(IDEOGRAPHIC_SPACE, font);
-    if (single <= 0) single = (font && font->line_height > 0) ? (font->line_height / 2) : FONT_FALLBACK_CHAR_WIDTH;
-    return single * 2;
+    return getCharWidth(0x3000) * 2;
 }
 
 // ========== 排版一页（含避头尾 + 两端对齐计算） ==========
@@ -246,37 +217,13 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
 
     if (!file.seek(startOffset)) return result;
 
-    const int effectiveMaxWidth = maxLineWidth - getSafetyMargin();
-    // effectiveMaxWidth 下限保护：极端小屏幕或大安全余量时可能 ≤ 0，
-    // 此时排版逻辑无法正常工作（所有字符都会"溢出"）。保证至少 1px 避免除零和逻辑死循环
-    const int safeMaxWidth = (effectiveMaxWidth > 0) ? effectiveMaxWidth : 1;
+    // 排版限宽与显示层 labelW 同源（I2 字宽单一真源）
+    const int maxWidth = maxLineWidth;
 
-    // 全角空格缩进（U+3000 × 2，UTF-8 编码）
-    // INDENT_STR 固定，但宽度运行时从字体测量，消除对 "14px × 2" 的硬编码假设
+    // 全角空格缩进（U+3000 × 2，UTF-8 编码），宽度运行时从字体测量
     static const char INDENT_STR[] = "\xE3\x80\x80\xE3\x80\x80";
-    static const int  INDENT_CHARS = 2;
-    const int INDENT_WIDTH = getIndentWidth();  // 运行时测量，适配任意字体
-    // 超大字体下 INDENT_WIDTH 可能超过 safeMaxWidth，此时缩进行会溢出 label。
-    // 降级：当缩进宽度超过可用宽度的 2/3 时，减少为 1 个全角空格；超过可用宽度则不缩进。
-    // 这保证缩进后仍留有空间容纳至少 1 个字符，避免整行被缩进占满后触发 LONG_DOT
-    int actualIndentWidth = INDENT_WIDTH;
-    int actualIndentChars = INDENT_CHARS;
-    const char* actualIndentStr = INDENT_STR;
-    static const char SINGLE_INDENT[] = "\xE3\x80\x80";
-    if (INDENT_WIDTH > safeMaxWidth) {
-        // 双空格缩进已超宽：尝试单空格
-        int half = getCharWidth(0x3000, font);
-        if (half > 0 && half <= safeMaxWidth) {
-            actualIndentStr = SINGLE_INDENT;
-            actualIndentWidth = half;
-            actualIndentChars = 1;
-        } else {
-            // 单空格也超宽：完全跳过缩进（降级，保证内容可见优先于排版美观）
-            actualIndentStr = "";
-            actualIndentWidth = 0;
-            actualIndentChars = 0;
-        }
-    }
+    const int INDENT_CHARS = 2;
+    const int INDENT_WIDTH = getIndentWidth();
 
     String outText;
     // 估算每行平均字符数：基于字体行高估算平均字符宽度（ASCII 约为行高/4，CJK 约为行高/2）
@@ -351,10 +298,10 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
                 }
 
                 // IN_PARA 状态：完成当前行 + 注入段间空行
-                // 必须用 safeMaxWidth（与布局限宽一致），否则两端对齐后
+                // 必须用 maxWidth（与布局限宽一致），否则两端对齐后
                 // 实际渲染宽度可能超过 label 宽度，导致 LVGL CLIP 截断内容
                 result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                    linePixelWidth, lineCharCount, safeMaxWidth, true);
+                    linePixelWidth, lineCharCount, maxWidth, true);
                 lineIdx++;
                 outText += '\n';
                 if (lineIdx >= pageLines) {
@@ -384,62 +331,34 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
 
             lastWasCR = false;
 
-            // ---- 新段落首行缩进注入 ----
+            // ---- 新段落首行：先流式跳过源文件已有缩进，再注入统一缩进 ----
             if (paraState == AT_BLANK) {
-                // 保存注入缩进前的状态：用于跨 buffer 边界回滚
-                // 当 U+3000 全角空格的 0xE3 字节落在 buffer 末尾时（p + 2 >= end），
-                // 跳过条件会失败退出 while 循环，但下一轮 layoutPage 调用时 paraState 已变为 IN_PARA，
-                // 剩余的 0x80 0x80 续字节会被当作无效 UTF-8 替换为 U+FFFD（缩进丢失 + 字符损坏）
-                // 修复方案：检测到边界场景时撤销已注入的缩进，退回段首位置，
-                // 让外层 while 重新读 buffer（新 buffer 从段首开始，包含完整 U+3000）
-                int outTextLenBeforeIndent = outText.length();   // 注入缩进前的 outText 长度
-                uint32_t paraStartPos = localPos;                 // 段首字节位置
-
-                if (actualIndentWidth > 0) {
-                    outText += actualIndentStr;
-                    linePixelWidth = actualIndentWidth;
-                    lineCharCount  = actualIndentChars;
-                } else {
-                    linePixelWidth = 0;
-                    lineCharCount = 0;
-                }
-                lineStartPos   = outText.length();
-                paraState = IN_PARA;
-
-                // 跳过源文件中已有的段首缩进（空格、全角空格），避免二次叠加
+                bool needReread = false;
                 while (p < end) {
                     if (*p == ' ' || *p == '\t') {
                         p++; localPos++;
-                    } else if ((uint8_t)*p == 0xE3 && p + 2 < end &&
-                               (uint8_t)p[1] == 0x80 && (uint8_t)p[2] == 0x80) {
-                        p += 3; localPos += 3;  // U+3000 全角空格
+                    } else if ((uint8_t)*p == 0xE3) {
+                        // U+3000 跨 buffer 边界：不消费，保持 AT_BLANK 并从本字节重读
+                        if (p + 2 >= end) { needReread = true; break; }
+                        if ((uint8_t)p[1] == 0x80 && (uint8_t)p[2] == 0x80) {
+                            p += 3; localPos += 3;
+                            continue;
+                        }
+                        break;
                     } else {
                         break;
                     }
                 }
-                // 检测不完整的 U+3000（0xE3 落在 buffer 末尾，后续 0x80 0x80 未读入）
-                // 实际 bug：p < end，p 指向 0xE3，p + 2 >= end → while 因 p+2<end 失败而 break
-                //   原 if (p >= end) 检查不触发（p < end），0xE3 落入 UTF-8 解码
-                //   pos = localPos → 下 buffer 从 0xE3 开始，但 paraState 已 = IN_PARA
-                //   源 U+3000 被当作普通字符，行首多 1 个全角空格
-                // 修复：检测 p < end && *p == 0xE3 && p + 2 >= end 时回滚
-                // 注意：p == end 时不读 *p（越界），且不可能是 0xE3 边界
-                //   （若是完整 U+3000，while 已跳过；p==end 说明全是 ASCII 空白）
-                if (p < end && (uint8_t)*p == 0xE3 && p + 2 >= end &&
-                    fileSize - paraStartPos >= 3) {
-                    outText = outText.substring(0, outTextLenBeforeIndent);
-                    linePixelWidth = 0;
-                    lineCharCount = 0;
-                    lineStartPos = outText.length();
-                    paraState = AT_BLANK;
-                    localPos = paraStartPos;
-                    break;
-                }
-                if (p >= end) {
+                if (needReread || p >= end) {
                     pos = localPos;
                     break;
                 }
-                // p < end 且非不完整 U+3000：落入下方 UTF-8 解码
+
+                outText += INDENT_STR;
+                linePixelWidth = INDENT_WIDTH;
+                lineCharCount  = INDENT_CHARS;
+                lineStartPos   = outText.length();
+                paraState = IN_PARA;
             }
 
             // ---- UTF-8 解码 ----
@@ -466,43 +385,29 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
             else if (clen == 3) charCode = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
             else charCode = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
 
-            uint16_t cw = getCharWidth(charCode, font);
+            uint16_t cw = getCharWidth(charCode);
 
             // ---- 零宽字符处理 ----
-            // 区分两类零宽字符：
-            //   1. 组合附加符号（U+0300-U+036F 等）：必须附加到前一字形渲染，
-            //      静默跳过会丢失重音/声调等视觉信息（如 é = e + U+0301）
-            //   2. 真正的零宽字符（ZWJ/ZWNJ/BOM/零宽空格）：可安全跳过
+            // 组合附加符号附加到前一字形渲染（仅当当前行已有字符）；
+            // 其他零宽字符（ZWJ/ZWNJ/BOM/零宽空格）及行首组合字符跳过
             if (cw == 0) {
-                bool isCombining =
-                    (charCode >= 0x0300 && charCode <= 0x036F) ||  // Combining Diacritical Marks
-                    (charCode >= 0x1AB0 && charCode <= 0x1AFF) ||  // Extended
-                    (charCode >= 0x1DC0 && charCode <= 0x1DFF) ||  // Supplement
-                    (charCode >= 0x20D0 && charCode <= 0x20FF) ||  // for Symbols
-                    (charCode >= 0xFE20 && charCode <= 0xFE2F);    // Half Marks
-
-                // 仅当当前行已有字符时才附加，避免组合字符出现在行首
-                // （行首组合字符无前一字形可附加，丢弃是唯一合理降级）
-                if (isCombining && lineCharCount > 0) {
-                    // 追加到 outText 让 LVGL 附加到前一字形渲染，
-                    // 不增加 linePixelWidth 和 lineCharCount（宽度为 0）
+                if (isCombiningChar(charCode) && lineCharCount > 0) {
                     for (int i = 0; i < clen; i++) outText += (char)p[i];
                 }
-                // 其他零宽字符或行首组合字符：静默跳过
                 p += clen;
                 localPos += clen;
                 continue;
             }
 
             // ---- 换行判定（含避头尾 pull-back） ----
-            // 用 safeMaxWidth 保证极端小屏幕下也不会除零或死循环
-            if (linePixelWidth + cw > safeMaxWidth && linePixelWidth > 0) {
+            // 用 maxWidth 保证极端小屏幕下也不会除零或死循环
+            if (linePixelWidth + cw > maxWidth && linePixelWidth > 0) {
 
                 if (isLineStartProhibited(charCode)) {
                     // 若已是末行，跳过拉回；否则被拉回的字符会因 pageFull 而丢失
                     if (lineIdx + 1 >= pageLines) {
                         result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, safeMaxWidth, false);
+                            linePixelWidth, lineCharCount, maxWidth, false);
                         lineIdx++;
                         outText += '\n';
                         pageFull = true;
@@ -527,7 +432,7 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
 
                         // 结算缩短后的行
                         result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, safeMaxWidth, false);
+                            linePixelWidth, lineCharCount, maxWidth, false);
                         lineIdx++;
                         outText += '\n';
 
@@ -546,7 +451,7 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
                     } else {
                         // 无法拉回，正常换行（禁则字符在行首，可接受的降级）
                         result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, safeMaxWidth, false);
+                            linePixelWidth, lineCharCount, maxWidth, false);
                         lineIdx++;
                         outText += '\n';
 
@@ -568,7 +473,7 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
 
                 // ---- 正常换行（非禁则字符） ----
                 result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                    linePixelWidth, lineCharCount, safeMaxWidth, false);
+                    linePixelWidth, lineCharCount, maxWidth, false);
                 lineIdx++;
                 outText += '\n';
                 linePixelWidth = 0;
@@ -595,12 +500,12 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
     // ---- 处理最后一行 ----
     if (linePixelWidth > 0 || (outText.length() > 0 && outText[outText.length() - 1] == '\n')) {
         if (linePixelWidth > 0 && lineIdx < pageLines) {
-            // 末行：与布局限宽保持一致（safeMaxWidth），
+            // 末行：与布局限宽保持一致（maxWidth），
             // 避免两端对齐后超出 label 宽度导致 CLIP 截断
             // lineIdx < pageLines 保护：pageFull break 路径中行已结算但 linePixelWidth
             // 未清零，此处避免重复结算 + lineLetterSpace[pageLines] 越界写入
             result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                linePixelWidth, lineCharCount, safeMaxWidth, true);
+                linePixelWidth, lineCharCount, maxWidth, true);
             lineIdx++;
         }
     } else if (lineIdx == 0 && outText.length() > 0 && outText[outText.length() - 1] != '\n') {
@@ -649,69 +554,58 @@ void Reader::releaseAllChapterCaches() {
     currentPageInChapter = 0;
 }
 
-int Reader::renderChapterToCache(int slot, uint32_t chapterIndex) {
-    if (slot < 0 || slot > 2) return 0;
-    releaseChapterCache(slot);
+CachedPage Reader::makeEmptyPage(uint32_t startOffset) {
+    CachedPage page;
+    page.text = "";
+    page.startOffset = startOffset;
+    page.lineCount = 1;
+    memset(page.lineLetterSpace, 0, sizeof(page.lineLetterSpace));
+    return page;
+}
 
-    // PSRAM 余量预检：pages.push_back 在 OOM 时是 UB（PSRAMAllocator 返回 nullptr，
-    // std::vector::push_back 不处理 nullptr 分配器返回值）
-    // 参考 ChapterManager::loadToPSRAM 的预检模式
-    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < PSRAM_HEADROOM_BYTES) {
-        BKLOG("renderChapterToCache: PSRAM low, skipping ch=%lu", chapterIndex);
+void Reader::releasePreRenderBuf() {
+    preRenderBuf.pages.clear();
+    std::vector<CachedPage, PSRAMAllocator<CachedPage>>().swap(preRenderBuf.pages);
+    preRenderBuf.valid = false;
+    preRenderBuf.chapterIndex = 0;
+}
+
+// 渲染单章到 dest：命中 SD 二级缓存则反序列化，否则逐页 layoutPage 并回写 SD 缓存
+int Reader::renderChapter(ChapterTextCache& dest, uint32_t chapterIndex, bool useSdCache) {
+    dest.pages.clear();
+    dest.chapterIndex = chapterIndex;
+    dest.valid = false;
+
+    uint32_t totalCh = chapterMgr.getCount();
+    if (chapterIndex >= totalCh) {
+        BKLOG("renderChapter: ch=%lu >= totalCh=%lu", chapterIndex, totalCh);
         return 0;
     }
 
-    uint32_t totalCh = chapterMgr.getCount();
-    if (chapterIndex >= totalCh) { BKLOG("renderChapterToCache: ch=%lu >= totalCh=%lu", chapterIndex, totalCh); return 0; }
-
     ChapterManager::ChapterInfo info = chapterMgr.getInfo(chapterIndex);
     uint32_t startOff = info.offset;
-    uint32_t endOff;
-    if (chapterIndex + 1 < totalCh) {
-        endOff = chapterMgr.getInfo(chapterIndex + 1).offset;
-    } else {
-        endOff = fileSize;
-    }
-    BKLOG("renderChapterToCache: slot=%d ch=%lu off[%lu,%lu) title='%s'",
-          slot, chapterIndex, startOff, endOff, info.title.c_str());
+    uint32_t endOff = (chapterIndex + 1 < totalCh)
+                          ? chapterMgr.getInfo(chapterIndex + 1).offset
+                          : fileSize;
+    BKLOG("renderChapter: ch=%lu off[%lu,%lu) title='%s'",
+          chapterIndex, startOff, endOff, info.title.c_str());
 
+    // 零长度章节（相邻标题无正文）：空占位页让翻页能跨过空章到达下一章
     if (startOff >= endOff || startOff >= fileSize) {
-        BKLOG("renderChapterToCache: INVALID range startOff=%lu endOff=%lu fileSize=%lu",
-              startOff, endOff, fileSize);
-        // 零长度章节（相邻标题无正文）：创建空占位页并标记 valid，
-        // 让翻页能跳过此空章到达下一章，避免用户卡死在上一章末页
-        chTextCache[slot].chapterIndex = chapterIndex;
-        CachedPage emptyPage;
-        emptyPage.text = "";
-        emptyPage.startOffset = startOff;
-        emptyPage.lineCount = 1;
-        memset(emptyPage.lineLetterSpace, 0, sizeof(emptyPage.lineLetterSpace));
-        chTextCache[slot].pages.push_back(std::move(emptyPage));
-        chTextCache[slot].valid = true;
-        return chTextCache[slot].pages.size();
+        dest.pages.push_back(makeEmptyPage(startOff));
+        dest.valid = true;
+        return dest.pages.size();
     }
-
-    chTextCache[slot].chapterIndex = chapterIndex;
-    chTextCache[slot].pages.clear();
 
     // ===== SD 卡二级缓存查找 =====
-    // 命中则跳过 layoutPage 直接反序列化，避免重复排版计算（切章速度提升 5-10x）
-    // 未命中则正常 layoutPage 渲染，渲染完成后序列化写入 SD 缓存
-    if (sdCacheReady && sdCacheBuf) {
+    if (useSdCache && sdCacheReady) {
         size_t dataLen = 0;
         if (sdCache.findChapter(bookHash, chapterIndex, sdCacheBuf,
-                                ReaderCache::SLOT_SIZE, dataLen)) {
-            BKLOG("renderChapterToCache: SD cache HIT ch=%lu len=%u",
-                  chapterIndex, (unsigned)dataLen);
-            if (deserializeChapter(chTextCache[slot], sdCacheBuf, dataLen)) {
-                RDLOG("renderChapterToCache: SD cache loaded slot=%d ch=%u pages=%u",
-                      slot, chapterIndex, (unsigned)chTextCache[slot].pages.size());
-                return chTextCache[slot].pages.size();
-            } else {
-                BKLOG("renderChapterToCache: SD cache deserialize FAILED ch=%lu, fallback to layoutPage",
-                      chapterIndex);
-                chTextCache[slot].pages.clear();
-            }
+                                ReaderCache::SLOT_SIZE, dataLen) &&
+            deserializeChapter(dest, sdCacheBuf, dataLen)) {
+            BKLOG("renderChapter: SD cache HIT ch=%lu len=%u pages=%u",
+                  chapterIndex, (unsigned)dataLen, (unsigned)dest.pages.size());
+            return dest.pages.size();
         }
     }
 
@@ -720,150 +614,59 @@ int Reader::renderChapterToCache(int slot, uint32_t chapterIndex) {
     while (currentPos < endOff) {
         PageLayoutResult result = layoutPage(currentPos, needIndent, endOff);
         needIndent = result.nextPageIndent;
-        // 空文本+未推进：layoutPage 失败（如 EOF），退出避免无限循环
-        if (result.text.isEmpty() && result.nextOffset <= currentPos) break;
-        // 布局未推进（如纯空白页且 nextOffset 未变）：强制推进 1 字节防止无限循环
-        if (result.nextOffset <= currentPos) {
-            currentPos = currentPos + 1;
-            continue;
-        }
+        // 文件读取/seek 失败时 layoutPage 不推进偏移，停止渲染（真实 I/O 错误边界）
+        if (result.nextOffset <= currentPos) break;
 
         // 跳过纯空白页（只剩 \n），避免章间出现空白页
         bool hasContent = false;
         for (int i = 0; i < result.text.length(); i++) {
             if (result.text[i] != '\n') { hasContent = true; break; }
         }
-        if (!hasContent) { currentPos = result.nextOffset; continue; }
-
-        CachedPage page;
-        page.text = std::move(result.text);
-        page.startOffset = currentPos;
-        page.lineCount = result.lineCount;
-        memcpy(page.lineLetterSpace, result.lineLetterSpace, sizeof(page.lineLetterSpace));
-        chTextCache[slot].pages.push_back(std::move(page));
+        if (hasContent) {
+            CachedPage page;
+            page.text = std::move(result.text);
+            page.startOffset = currentPos;
+            page.lineCount = result.lineCount;
+            memcpy(page.lineLetterSpace, result.lineLetterSpace, sizeof(page.lineLetterSpace));
+            dest.pages.push_back(std::move(page));
+        }
 
         currentPos = result.nextOffset;
         if (currentPos >= endOff) break;
-
         vTaskDelay(0);
     }
 
-    if (chTextCache[slot].pages.empty()) {
-        CachedPage emptyPage;
-        emptyPage.text = "";
-        emptyPage.startOffset = startOff;
-        emptyPage.lineCount = 1;
-        memset(emptyPage.lineLetterSpace, 0, sizeof(emptyPage.lineLetterSpace));
-        chTextCache[slot].pages.push_back(std::move(emptyPage));
+    if (dest.pages.empty()) {
+        dest.pages.push_back(makeEmptyPage(startOff));
     }
+    dest.valid = true;
 
-    chTextCache[slot].valid = true;
-
-    // ---- 写入 SD 卡二级缓存（关键修复：原代码漏调 storeChapter，缓存永远不填充）----
-    // 仅当本次为 layoutPage 实际渲染（非 SD 缓存命中）且非空占位页时才写入。
-    // 缓存命中路径在上方已 return，不会到达此处。
-    // 失败不致命：仅记录日志，不影响当前章节阅读。
-    if (sdCacheReady && sdCacheBuf && !chTextCache[slot].pages.empty()) {
-        size_t serLen = serializeChapter(chTextCache[slot], sdCacheBuf,
-                                          ReaderCache::SLOT_SIZE);
+    // ---- 写入 SD 卡二级缓存（仅 layoutPage 渲染路径；命中路径已在上方 return） ----
+    if (useSdCache && sdCacheReady) {
+        size_t serLen = serializeChapter(dest, sdCacheBuf, ReaderCache::SLOT_SIZE);
         if (serLen > 0 && serLen <= ReaderCache::MAX_DATA_LEN) {
             if (!sdCache.storeChapter(bookHash, chapterIndex, sdCacheBuf, serLen)) {
-                BKLOG("renderChapterToCache: SD storeChapter FAILED ch=%lu (non-critical)",
-                      chapterIndex);
+                BKLOG("renderChapter: SD storeChapter FAILED ch=%lu (non-critical)", chapterIndex);
             } else {
-                RDLOG("renderChapterToCache: SD stored ch=%u len=%u",
-                      chapterIndex, (unsigned)serLen);
+                RDLOG("renderChapter: SD stored ch=%u len=%u", chapterIndex, (unsigned)serLen);
             }
-        } else if (serLen == 0 && !chTextCache[slot].pages.empty()) {
-            // 序列化失败：通常因章节过大超过 SLOT_SIZE（极端罕见）
-            // 仅记录不报错，PSRAM 三章缓存仍正常工作
-            BKLOG("renderChapterToCache: serialize failed/skip ch=%lu pages=%u (chapter too large?)",
-                  chapterIndex, (unsigned)chTextCache[slot].pages.size());
         }
     }
 
-    RDLOG("renderChapterToCache: slot=%d ch=%u pages=%u", slot, chapterIndex,
-          (unsigned)chTextCache[slot].pages.size());
-    return chTextCache[slot].pages.size();
+    RDLOG("renderChapter: ch=%u pages=%u", chapterIndex, (unsigned)dest.pages.size());
+    return dest.pages.size();
 }
 
-// 渲染到预渲染暂存区
+int Reader::renderChapterToCache(int slot, uint32_t chapterIndex) {
+    if (slot < 0 || slot > 2) return 0;
+    releaseChapterCache(slot);
+    return renderChapter(chTextCache[slot], chapterIndex, true);
+}
+
 int Reader::renderToPreBuffer(uint32_t chapterIndex) {
-    preRenderBuf.pages.clear();
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>>().swap(preRenderBuf.pages);
-    preRenderBuf.valid = false;
+    releasePreRenderBuf();
     preRenderBuf.chapterIndex = chapterIndex;
-
-    // PSRAM 余量预检（同 renderChapterToCache）
-    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < PSRAM_HEADROOM_BYTES) {
-        BKLOG("renderToPreBuffer: PSRAM low, skipping ch=%lu", chapterIndex);
-        return 0;
-    }
-
-    uint32_t totalCh = chapterMgr.getCount();
-    if (chapterIndex >= totalCh) return 0;
-
-    ChapterManager::ChapterInfo info = chapterMgr.getInfo(chapterIndex);
-    uint32_t startOff = info.offset;
-    uint32_t endOff;
-    if (chapterIndex + 1 < totalCh) {
-        endOff = chapterMgr.getInfo(chapterIndex + 1).offset;
-    } else {
-        endOff = fileSize;
-    }
-    if (startOff >= endOff || startOff >= fileSize) {
-        // 零长度章节：创建空占位页（同 renderChapterToCache 处理）
-        CachedPage emptyPage;
-        emptyPage.text = "";
-        emptyPage.startOffset = startOff;
-        emptyPage.lineCount = 1;
-        memset(emptyPage.lineLetterSpace, 0, sizeof(emptyPage.lineLetterSpace));
-        preRenderBuf.pages.push_back(std::move(emptyPage));
-        preRenderBuf.valid = true;
-        return preRenderBuf.pages.size();
-    }
-
-    uint32_t currentPos = startOff;
-    bool needIndent = true;
-    while (currentPos < endOff) {
-        PageLayoutResult result = layoutPage(currentPos, needIndent, endOff);
-        needIndent = result.nextPageIndent;
-        if (result.text.isEmpty() && result.nextOffset <= currentPos) break;
-        // 布局未推进（极少见但可能发生在空内容文件上）：强制推进 1 字节防止无限循环
-        if (result.nextOffset <= currentPos) {
-            currentPos = currentPos + 1;
-            continue;
-        }
-
-        bool hasContent = false;
-        for (int i = 0; i < result.text.length(); i++) {
-            if (result.text[i] != '\n') { hasContent = true; break; }
-        }
-        if (!hasContent) { currentPos = result.nextOffset; continue; }
-
-        CachedPage page;
-        page.text = std::move(result.text);
-        page.startOffset = currentPos;
-        page.lineCount = result.lineCount;
-        memcpy(page.lineLetterSpace, result.lineLetterSpace, sizeof(page.lineLetterSpace));
-        preRenderBuf.pages.push_back(std::move(page));
-
-        currentPos = result.nextOffset;
-        if (currentPos >= endOff) break;
-        vTaskDelay(0);
-    }
-
-    if (preRenderBuf.pages.empty()) {
-        CachedPage emptyPage;
-        emptyPage.text = "";
-        emptyPage.startOffset = startOff;
-        emptyPage.lineCount = 1;
-        memset(emptyPage.lineLetterSpace, 0, sizeof(emptyPage.lineLetterSpace));
-        preRenderBuf.pages.push_back(std::move(emptyPage));
-    }
-
-    preRenderBuf.valid = true;
-    return preRenderBuf.pages.size();
+    return renderChapter(preRenderBuf, chapterIndex, false);
 }
 
 void Reader::initChapterCache(uint32_t centerIdx) {
@@ -875,12 +678,7 @@ void Reader::initChapterCache(uint32_t centerIdx) {
     if (totalCh == 0) {
         chTextCache[1].chapterIndex = 0;
         chTextCache[1].pages.clear();
-        CachedPage page;
-        page.text = "";
-        page.startOffset = 0;
-        page.lineCount = 1;
-        memset(page.lineLetterSpace, 0, sizeof(page.lineLetterSpace));
-        chTextCache[1].pages.push_back(std::move(page));
+        chTextCache[1].pages.push_back(makeEmptyPage(0));
         chTextCache[1].valid = true;
         cachedChapterCenter = 0;
         currentPageInChapter = 0;
@@ -916,11 +714,9 @@ void Reader::shiftCacheForward() {
     // 优先使用预渲染暂存区
     if (preRenderBuf.valid && preRenderBuf.chapterIndex == (uint32_t)(cachedChapterCenter + 2)) {
         chTextCache[2] = std::move(preRenderBuf);
-        preRenderBuf.valid = false;
-        preRenderBuf.pages.clear();
+        releasePreRenderBuf();
     } else {
-        chTextCache[2].valid = false;
-        chTextCache[2].pages.clear();
+        releaseChapterCache(2);
         if ((uint32_t)(cachedChapterCenter + 1) < totalCh) {
             renderChapterToCache(2, (uint32_t)(cachedChapterCenter + 1));
         }
@@ -937,11 +733,9 @@ void Reader::shiftCacheBackward() {
     // 优先使用预渲染暂存区
     if (preRenderBuf.valid && preRenderBuf.chapterIndex == (uint32_t)(cachedChapterCenter - 2)) {
         chTextCache[0] = std::move(preRenderBuf);
-        preRenderBuf.valid = false;
-        preRenderBuf.pages.clear();
+        releasePreRenderBuf();
     } else {
-        chTextCache[0].valid = false;
-        chTextCache[0].pages.clear();
+        releaseChapterCache(0);
         if (cachedChapterCenter > 0) {
             renderChapterToCache(0, (uint32_t)(cachedChapterCenter - 1));
         }
@@ -993,15 +787,9 @@ bool Reader::open(const String &path, const lv_font_t *f,
     maxPageHeight = screenHeight - topMargin - bottomMargin;
 
     // ---- 运行时测量字体行高 + 计算可容纳行数 ----
-    // 行高直接从 font->line_height 读取，无需手动配置
-    // 字体无效时回退到 FONT_FALLBACK_LINE_HEIGHT（基于屏幕高度自动计算）
-    if (font && font->line_height > 0) {
-        fontLineHeight = font->line_height;
-    } else {
-        fontLineHeight = FONT_FALLBACK_LINE_HEIGHT;
-    }
-    // 除零保护：极端情况下保证至少为 1
-    // 否则 maxPageHeight / fontLineHeight 会触发整数除零（UB，通常硬件异常）
+    assert(f != nullptr);
+    fontLineHeight = font->line_height;
+    // 除零保护：保证 maxPageHeight / fontLineHeight 不触发整数除零
     if (fontLineHeight < 1) fontLineHeight = 1;
     pageLines = maxPageHeight / fontLineHeight;
     if (pageLines < 1)  pageLines = 1;
@@ -1109,26 +897,19 @@ bool Reader::open(const String &path, const lv_font_t *f,
     }
     if (!sdCacheReady) {
         if (sdCache.init()) {
-            sdCacheReady = true;
             // 分配序列化/反序列化复用缓冲区（必须 >= SLOT_SIZE，否则缓存读写会溢出）
-            // 优先 PSRAM（128KB），DRAM 回退仅在足够大时才使用
             sdCacheBuf = (uint8_t*)heap_caps_malloc(ReaderCache::SLOT_SIZE,
                                                      MALLOC_CAP_SPIRAM);
             if (!sdCacheBuf) {
-                // PSRAM 不足：尝试从 DRAM 分配完整 128KB（罕见，但保证一致性）
-                // 不再回退到 32KB 小缓冲区，否则 findChapter 传入 SLOT_SIZE 但实际只有 32KB
-                // 会导致 buffer overflow（CVE 级安全问题）
-                sdCacheBuf = (uint8_t*)malloc(ReaderCache::SLOT_SIZE);
-            }
-            if (!sdCacheBuf) {
-                // 内存全失败：保留 sdCacheReady 但缓冲区为空，
-                // findChapter/serializeChapter 会因 sdCacheBuf==nullptr 跳过
-                BKLOG("open: sdCacheBuf alloc failed (%u bytes), SD cache degraded",
+                BKLOG("open: sdCacheBuf alloc failed (%u bytes), SD cache disabled",
                       (unsigned)ReaderCache::SLOT_SIZE);
+                sdCache.deinit();
+            } else {
+                sdCacheReady = true;   // sdCacheReady 为真时 sdCacheBuf 必非空（I5）
+                BKLOG("open: SD cache ready, buf=%p", sdCacheBuf);
             }
-            BKLOG("open: SD cache ready, buf=%p", sdCacheBuf);
         } else {
-            BKLOG("open: SD cache init failed, fallback to PSRAM-only");
+            BKLOG("open: SD cache init failed, PSRAM-only");
         }
     }
 
@@ -1187,10 +968,8 @@ void Reader::close() {
         sdCache.deinit();   // 内部：flush() + cacheFile.close() + initialized=false
         sdCacheReady = false;
     }
-    if (sdCacheBuf) {
-        free(sdCacheBuf);
-        sdCacheBuf = nullptr;
-    }
+    heap_caps_free(sdCacheBuf);
+    sdCacheBuf = nullptr;
 }
 
 // ========== 翻页（内存缓存路径） ==========
@@ -1390,24 +1169,6 @@ String Reader::offsetPath() const {
 
 // ========== 缓存目录管理 ==========
 
-void Reader::removeCacheDir() {
-    String dir = cacheDirPath();
-    if (!SD_MMC.exists(dir)) return;
-
-    File d = SD_MMC.open(dir);
-    if (d && d.isDirectory()) {
-        File f = d.openNextFile();
-        while (f) {
-            String path = dir + String(f.name());
-            f.close();
-            SD_MMC.remove(path);
-            f = d.openNextFile();
-        }
-        d.close();
-    }
-    SD_MMC.rmdir(dir);
-}
-
 void Reader::removeCacheByBookPath(const String& bookPath) {
     String dir = "/cache/" + Reader::getBookBaseName(bookPath) + "/";
     if (!SD_MMC.exists(dir)) return;
@@ -1478,11 +1239,7 @@ size_t Reader::serializeChapter(const ChapterTextCache& cache,
                                  uint8_t* buffer, size_t bufSize) const {
     if (!buffer || bufSize < SER_HEADER_SIZE) return 0;
 
-    // 预估大小：如果可能超过 bufSize，提前返回 0，避免半写
-    // 估算公式：header + pageCount * (page_header + avg_text)
-    // 这里直接保守计算上限：所有页面都用 MAX_OUT_TEXT_LEN
-    // 若估算已超限则放弃序列化（让上层跳过 storeChapter）
-    // 实际中不会触发，因为 SLOT_SIZE=256KB >> 单章典型大小
+    // 逐字段写入，writeBytes 检查剩余空间；返回 0 表示缓冲区不足或超出 uint16_t 页数上限
     size_t pageCount = cache.pages.size();
     if (pageCount > 65535) return 0;  // uint16_t 范围限制
 

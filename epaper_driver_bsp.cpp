@@ -65,26 +65,14 @@ epaper_driver_display::epaper_driver_display(int width, int height,custom_lcd_sp
 	spi_gpio_init();
 
     buffer = (uint8_t *)heap_caps_malloc(lcd_spi_data.buffer_len, MALLOC_CAP_SPIRAM);
-    if (buffer) {
-        bufferInPSRAM = true;
-    } else {
-        ESP_LOGE(TAG, "PSRAM allocation failed for display buffer (%u bytes), trying DRAM", lcd_spi_data.buffer_len);
-        buffer = (uint8_t *)malloc(lcd_spi_data.buffer_len);
-        bufferInPSRAM = false;
-    }
     if (!buffer) {
-        ESP_LOGE(TAG, "FATAL: Cannot allocate display buffer from PSRAM or DRAM");
-        bufferAllocated = false;
-        return;
+        ESP_LOGE(TAG, "FATAL: Cannot allocate display buffer from PSRAM (%u bytes)", lcd_spi_data.buffer_len);
+        esp_restart();
     }
-    bufferAllocated = true;
 }
 
 epaper_driver_display::~epaper_driver_display() {
-    if (buffer) {
-        if (bufferInPSRAM) heap_caps_free(buffer);
-        else               free(buffer);
-    }
+    if (buffer) heap_caps_free(buffer);
 }
 
 void epaper_driver_display::spi_gpio_init() {
@@ -99,11 +87,11 @@ void epaper_driver_display::spi_gpio_init() {
 	gpio_conf.pin_bit_mask = (0x1ULL<<rst) | (0x1ULL<<dc) | (0x1ULL<<cs);
 	gpio_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
 	gpio_conf.pull_up_en = GPIO_PULLUP_ENABLE;
-	ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
+	ESP_ERROR_CHECK(gpio_config(&gpio_conf));
 
 	gpio_conf.mode = GPIO_MODE_INPUT;
 	gpio_conf.pin_bit_mask = (0x1ULL<<busy);
-	ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
+	ESP_ERROR_CHECK(gpio_config(&gpio_conf));
 
     set_rst_1();
 }
@@ -135,14 +123,13 @@ void epaper_driver_display::spi_port_init() {
 
 void epaper_driver_display::read_busy() {
     int busy = lcd_spi_data.busy;
-    // 超时保护：EPD 硬件故障或 BUSY 引脚断线时避免无限阻塞主循环
-    // 正常全屏刷新最长约 1.5s，5s 超时留 3x 余量；超时后放弃等待让主循环继续
+    // 正常全屏刷新约 1.5s，BUSY 持续高电平 5s 视为硬件故障，重启恢复
     const int timeoutMs = 5000;
     int elapsed = 0;
     while (gpio_get_level((gpio_num_t)busy) == 1) {
         if (elapsed >= timeoutMs) {
-            ESP_LOGE(TAG, "read_busy timeout: EPD BUSY stuck HIGH for %dms", elapsed);
-            return;
+            ESP_LOGE(TAG, "read_busy timeout: EPD BUSY stuck HIGH for %dms, restarting", elapsed);
+            esp_restart();
         }
         vTaskDelay(pdMS_TO_TICKS(5));
         elapsed += 5;
@@ -150,15 +137,11 @@ void epaper_driver_display::read_busy() {
 }
 
 void epaper_driver_display::SPI_SendByte(uint8_t data) {
-    esp_err_t ret;
-  	spi_transaction_t t; 
-  	memset(&t, 0, sizeof(t));
-  	t.length = 8;      
-  	t.tx_buffer = &data;
-  	ret = spi_device_polling_transmit(spi, &t);
-  	if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SPI_SendByte failed: %s", esp_err_to_name(ret));
-    }
+    spi_transaction_t t;
+    memset(&t, 0, sizeof(t));
+    t.length = 8;
+    t.tx_buffer = &data;
+    ESP_ERROR_CHECK(spi_device_polling_transmit(spi, &t));
 }
 
 void epaper_driver_display::EPD_SendData(uint8_t data) {
@@ -175,34 +158,15 @@ void epaper_driver_display::EPD_SendCommand(uint8_t command) {
   	set_cs_1();
 }
 
-void epaper_driver_display::writeBytes(uint8_t *buffer,int len) {
-    set_dc_1();
-  	set_cs_0();
-  	esp_err_t ret;
-  	spi_transaction_t t; 
-  	memset(&t, 0, sizeof(t));
-  	t.length = 8 * len;      
-  	t.tx_buffer = buffer;
-  	ret = spi_device_polling_transmit(spi, &t);
-  	if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "writeBytes failed: %s", esp_err_to_name(ret));
-    }
-  	set_cs_1();
-}
-
 void epaper_driver_display::writeBytes(const uint8_t *buffer, int len) {
     set_dc_1();
-  	set_cs_0();
-  	esp_err_t ret;
-  	spi_transaction_t t; 
-  	memset(&t, 0, sizeof(t));
-  	t.length = 8 * len;      
-  	t.tx_buffer = buffer;
-  	ret = spi_device_polling_transmit(spi, &t);
-  	if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "writeBytes (const) failed: %s", esp_err_to_name(ret));
-    }
-  	set_cs_1();
+    set_cs_0();
+    spi_transaction_t t;
+    memset(&t, 0, sizeof(t));
+    t.length = 8 * len;
+    t.tx_buffer = buffer;
+    ESP_ERROR_CHECK(spi_device_polling_transmit(spi, &t));
+    set_cs_1();
 }
 
 void epaper_driver_display::EPD_SetWindows(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend)
@@ -301,14 +265,11 @@ void epaper_driver_display::EPD_Init() {
 }
 
 void epaper_driver_display::EPD_Clear() {
-    if (!buffer || !bufferAllocated) { ESP_LOGE(TAG, "EPD_Clear: buffer not allocated"); return; }
-    int buffer_len = lcd_spi_data.buffer_len;
-    memset(buffer,0xff,buffer_len);
+    memset(buffer, 0xff, lcd_spi_data.buffer_len);
 }
 
 void epaper_driver_display::EPD_Display() {
     int buffer_len = lcd_spi_data.buffer_len;
-    if (!buffer) { ESP_LOGE(TAG, "EPD_Display: buffer not allocated"); return; }
     EPD_SendCommand(0x24);
     writeBytes(buffer,buffer_len);
     EPD_TurnOnDisplay();
@@ -316,7 +277,6 @@ void epaper_driver_display::EPD_Display() {
 
 void epaper_driver_display::EPD_DisplayPartBaseImage() {
     int buffer_len = lcd_spi_data.buffer_len;
-    if (!buffer) { ESP_LOGE(TAG, "EPD_DisplayPartBaseImage: buffer not allocated"); return; }
     EPD_SendCommand(0x24);
     writeBytes(buffer,buffer_len);
     EPD_SendCommand(0x26);
@@ -358,7 +318,6 @@ void epaper_driver_display::EPD_Init_Partial() {
 }
 
 void epaper_driver_display::EPD_DisplayPart() {
-    if (!buffer) { ESP_LOGE(TAG, "EPD_DisplayPart: buffer not allocated"); return; }
     EPD_SendCommand(0x24);
     writeBytes(buffer, lcd_spi_data.buffer_len);
     EPD_TurnOnDisplayPart();
@@ -376,58 +335,7 @@ void epaper_driver_display::EPD_DisplayPart() {
  * 因此比 EPD_DisplayPart() 快得多。
  */
 void epaper_driver_display::syncBaseImage() {
-    if (!buffer) { ESP_LOGE(TAG, "syncBaseImage: buffer not allocated"); return; }
     EPD_SendCommand(0x26);
     writeBytes(buffer, lcd_spi_data.buffer_len);
 }
 
-/**
- * 双次局部刷新 + 同步 Base Image（无闪烁清除残影）
- * 
- * 原理：
- * - 局部刷新（0xCF）无黑白闪烁
- * - 第一次刷新：将像素推到目标状态
- * - 第二次刷新：巩固刷新，把未完全到位的像素再推一把
- * - 同步 0x26（Base Image）确保后续局部刷新对比基准正确
- * 
- * 注意：此方法不切换 LUT，始终使用局部 LUT（WF_PARTIAL_1IN54_0）。
- * 初始化后的所有刷新都应使用此方法或 EPD_DisplayPart()。
- */
-void epaper_driver_display::EPD_FullRefreshWithBase(void) {
-    if (!buffer) { ESP_LOGE(TAG, "EPD_FullRefreshWithBase: buffer not allocated"); return; }
-    
-    int buffer_len = lcd_spi_data.buffer_len;
-    
-    // ① 第一次局部刷新：写 0x24 并局部刷新
-    EPD_SendCommand(0x24);
-    writeBytes(buffer, buffer_len);
-    EPD_TurnOnDisplayPart();
-    
-    // ② 第二次局部刷新：巩固刷新，减少残影
-    EPD_SendCommand(0x24);
-    writeBytes(buffer, buffer_len);
-    EPD_TurnOnDisplayPart();
-    
-    // ③ 同步 Base Image：写 0x26 与当前显示一致
-    EPD_SendCommand(0x26);
-    writeBytes(buffer, buffer_len);
-}
-
-void epaper_driver_display::EPD_DrawColorPixel(uint16_t x, uint16_t y,uint8_t color) {
-    if (x >= Width || y >= Height)
-    {
-        ESP_LOGE("EPD", "Out of bounds pixel: (%d,%d)", x, y);
-        return; 
-    }
-
-    uint16_t index = y * (Width / 8) + (x >> 3);
-    uint8_t bit = 7 - (x & 0x07);
-    if(color == DRIVER_COLOR_WHITE)
-    {
-        buffer[index] |= (0x01 << bit);
-    }
-    else
-    {
-        buffer[index] &= ~(0x01 << bit);
-    }
-}

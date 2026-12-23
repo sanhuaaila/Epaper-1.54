@@ -57,7 +57,7 @@ public:
     // 播放进度（由播放任务更新，UI 读取）
     std::atomic<uint32_t> currentBytes{0};   // 已播放字节数
     std::atomic<uint32_t> totalBytes{0};     // 总字节数
-    std::atomic<uint32_t> bytesPerSec{16000}; // 每秒字节数（用于计算时间）
+    std::atomic<uint32_t> bytesPerSec{0};     // 每秒字节数（0=尚未解析出码率）
 
     // FreeRTOS task 入口（内部调用，不要直接调用）
     void playbackTask();
@@ -67,26 +67,17 @@ private:
     std::atomic<bool> playing{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> stopRequest{false};
-    // 保存播放任务句柄，用于 stop() 超时后强制删除，避免双任务并发竞态
-    TaskHandle_t playTaskHandle = nullptr;
     uint8_t volume = 80;
     PlayMode playMode = PLAY_ORDER;
-    // playFile 模式：直接播放指定路径，绕过音乐索引
-    String taskFilePath;        // 非空时 playbackTask 用此路径，否则用索引
-    bool taskIsMp3 = false;     // playFile 模式下的格式标记
+    // playFile 模式的任务输入参数（任务启动前写入，启动后不再并发修改）
+    String taskFilePath;
+    bool taskIsMp3 = false;
 
+    bool startPlaybackTask();               // 清零状态并创建播放任务
     bool rebuildIndex(const String& dir);  // 扫描目录，写入索引文件
     bool playWAV(File& file);
     bool playMP3(File& file);
     int getNextIndex();
-
-    // 播放任务堆资源指针：playbackTask 分配，正常退出时置空，
-    // stop() 强制 vTaskDelete 后兜底释放（vTaskDelete 不调用析构/不执行 free）
-    void* taskMp3d = nullptr;
-    void* taskReadBuf = nullptr;
-    void* taskPcmBuf = nullptr;
-    void* taskWavBuf = nullptr;
-    File* taskFile = nullptr;  // playbackTask 中打开的文件，stop 兜底关闭
 };
 
 #endif // MUSIC_PLAYER_H

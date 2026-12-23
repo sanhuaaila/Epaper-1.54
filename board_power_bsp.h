@@ -14,25 +14,14 @@ private:
 
     adc_oneshot_unit_handle_t adc_handle;
     adc_cali_handle_t adc_cali_handle;
-    bool adc_initialized;
 
-    // 多采样 + 滑动平均滤波
-    static const int VOLTAGE_FILTER_SIZE = 16;
-    float voltageBuffer[VOLTAGE_FILTER_SIZE];
-    int voltageIndex;
-    float voltageSum;
-    int voltageCount;
-
-    float lastFilteredVoltage;    
-    float lastDisplayVoltage;     
-    uint8_t lastDisplayPercent;   
-    uint8_t lastDisplayPercentStable; // 稳定后的百分比（防抖输出）
+    float lastVoltage;
+    bool hasDisplayPercent;
+    uint8_t displayPercent;
 
     void initADC();
-    float readAverageVoltage();       // 多次采样取平均
-    float filterVoltage(float newVoltage);
-    float smoothDisplayVoltage(float newVoltage);
-    uint8_t voltageToPercent(float voltage); // 查表法百分比
+    bool readAverageVoltage(float &outVoltage);
+    uint8_t voltageToPercent(float voltage); // 锂电池放电曲线百分比
 
 public:
     board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_power_pin, uint8_t _vbat_power_pin);
@@ -50,7 +39,6 @@ public:
 
     void EnableDeepLowPowerMode();
     void EnterLowPowerMode();
-    void EnterDeepSleepKeepDisplay();
 };
 
 #endif

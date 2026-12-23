@@ -96,7 +96,6 @@ extern const unsigned long DELETE_SUCCESS_DISPLAY_MS;
 
 void createMainPage();
 void updateMainPageTime();   // 更新主页时间/日期显示（每秒调用）
-bool isTimeSynced();         // 检查 NTP 时间是否已同步
 void createBookshelfPage();
 void createReaderPage();
 void displayReaderPage(const CachedPage& page);
@@ -221,11 +220,6 @@ extern int chapterSelectScrollOffset; // 当前滚动偏移
 
 // 章节分组页滚动偏移（类似章节选择页的 chapterSelectScrollOffset）
 extern int chapterGroupScrollOffset;
-
-// 安全清理章节页面对象（同时清空 label 缓存，防止悬空指针）
-// 返回 true 表示成功清理，false 表示页面是活动屏幕暂时无法删除
-bool cleanupChapterGroupPage();
-bool cleanupChapterSelectPage();
 
 void createChapterGroupPage();
 bool updateChapterGroupHighlight(); // 仅更新分组页高亮，返回false表示页面已重建

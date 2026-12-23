@@ -29,8 +29,6 @@ private:
     const int Height;
     spi_device_handle_t spi;
     uint8_t *buffer = NULL;
-    bool bufferAllocated = false;
-    bool bufferInPSRAM   = false;
 
     void spi_gpio_init();
     void spi_port_init();
@@ -46,7 +44,6 @@ private:
     void SPI_SendByte(uint8_t data);
     void EPD_SendData(uint8_t data);
     void EPD_SendCommand(uint8_t command);
-    void writeBytes(uint8_t *buffer,int len);
     void writeBytes(const uint8_t *buffer, int len);
     void EPD_SetWindows(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend);
     void EPD_SetCursor(uint16_t Xstart, uint16_t Ystart);
@@ -67,8 +64,6 @@ public:
     void EPD_Init_Partial();
     void EPD_DisplayPart();
     void syncBaseImage();            /* 同步 Base Image（0x26）与当前 buffer 一致 */
-    void EPD_FullRefreshWithBase();  /* 双次局部刷新+同步Base Image（无闪烁清除残影） */
-    void EPD_DrawColorPixel(uint16_t x, uint16_t y,uint8_t color);
     uint8_t* getBuffer() { return buffer; }
     int getBufferLen() const { return lcd_spi_data.buffer_len; }
 };

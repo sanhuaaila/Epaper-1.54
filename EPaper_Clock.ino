@@ -147,11 +147,7 @@ lv_obj_t *hintLabel = NULL;    // 主页提示信息 (未配网提示 / 操作�
 ButtonHandler btnPwr(BUTTON_PWR, true, 400, 100);
 ButtonHandler btnBoot(BUTTON_BOOT, true, 500, 100);
 
-// 启动完成标志：setup() 跑完、主页加载好之后再置 true，
-// 期间 processKeyEvents() 直接丢弃所有按键事件。
-// 解决"电池供电开机时 PWR 按键抖动 → 误判成长按 → 立刻关机"
-// （之前用 10 秒屏蔽 + checkLongPressBoot 实现，已应用户要求移除屏蔽，
-//  改为在主界面未显示前静默丢弃事件，保留"开机即可长按"的语义）
+// 启动完成标志：setup() 跑完、主页加载好之后再置 true，此前定时器不采样按键
 bool g_bootComplete = false;
 
 // 硬件定时器：每 2ms 采样按键，避免 EPD 阻塞导致按键丢失
@@ -194,12 +190,6 @@ String wifiAPIP = "";
 // importPage / importIPLabel 已由 provisioningPage / transferPage 替代（声明在 AppUI.cpp）
 File uploadFile;
 
-// 构建锁：构建缓存时禁止一切按键
-std::atomic<bool> g_busyBuilding{false};
-
-// 导航锁：防止 lv_scr_load_anim 异步删除活动页面导致崩溃
-std::atomic<bool> g_navLocked{false};
-
 // 锁屏低功耗标志：进入锁屏时置 true，唤醒时置 false
 bool lockScreenLowPower = false;
 unsigned long lockScreenStartTime = 0;  // 锁屏开始时间（用于自动关机计时）
@@ -208,9 +198,7 @@ unsigned long lockScreenStartTime = 0;  // 锁屏开始时间（用于自动关�
 bool audioInitialized = false;
 static void ensureAudioInit() {
     if (audioInitialized) return;
-    board_power_bsp_t *power = get_power_handle();
-    if (power) power->POWER_Audio_ON();
-    i2c_master_Init();
+    get_power_handle()->POWER_Audio_ON();
     musicPlayer.init();
     audioInitialized = true;
 }
@@ -227,21 +215,6 @@ unsigned long g_toastStartTime = 0;
 unsigned long elapsed(unsigned long since) {
     unsigned long now = millis();
     return (now >= since) ? (now - since) : (ULONG_MAX - since + now + 1);
-}
-
-// PSRAM 余量预检：低于 PSRAM_HEADROOM_BYTES 时拒绝分配，避免 OOM 导致 hard fault
-static inline bool psramHasHeadroom() {
-    size_t free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    return free > PSRAM_HEADROOM_BYTES;
-}
-
-// 安全创建顶层 overlay（PSRAM 不足时返回 NULL）
-static lv_obj_t* safeOverlayCreate() {
-    if (!psramHasHeadroom()) {
-        Serial.println("[MEM] PSRAM low, skipping overlay");
-        return NULL;
-    }
-    return lv_obj_create(lv_layer_top());
 }
 
 extern board_power_bsp_t* get_power_handle();
@@ -276,8 +249,6 @@ void scanBookshelf();
 void updateBookshelfSelection(int oldIndex, int newIndex);
 void updateBookmarkSelection(int oldIndex, int newIndex);
 void displayCurrentPage();
-void safeCleanObj(lv_obj_t **obj);
-void safeNavLoad(lv_obj_t *page, lv_scr_load_anim_t anim, uint32_t speed, uint32_t delay, bool autoDel);
 void processKeyEvents();
 void updateMenuSelection();
 void updateBatteryDisplay();
@@ -316,24 +287,20 @@ static bool ntpSyncAndWait(unsigned long waitMs) {
     return false;
 }
 
-// 显示同步结果 toast
-static void showSyncResultToast(bool success) {
+static void showToast(const char *text, int w, int h) {
     if (g_toastOverlay) { lv_obj_del(g_toastOverlay); g_toastOverlay = NULL; }
-    g_toastOverlay = safeOverlayCreate();
-    if (!g_toastOverlay) return;
-    lv_obj_set_size(g_toastOverlay, 140, 40);
+    g_toastOverlay = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(g_toastOverlay, w, h);
     lv_obj_set_style_bg_color(g_toastOverlay, lv_color_white(), 0);
     lv_obj_set_style_border_width(g_toastOverlay, 1, 0);
     lv_obj_set_style_border_color(g_toastOverlay, lv_color_black(), 0);
     lv_obj_set_style_radius(g_toastOverlay, 4, 0);
     lv_obj_center(g_toastOverlay);
     lv_obj_t *tip = lv_label_create(g_toastOverlay);
-    if (tip) {
-        lv_obj_set_style_text_font(tip, &APP_FONT, 0);
-        lv_obj_set_style_text_color(tip, lv_color_black(), 0);
-        lv_label_set_text(tip, success ? "同步成功" : "同步失败");
-        lv_obj_center(tip);
-    }
+    lv_obj_set_style_text_font(tip, &APP_FONT, 0);
+    lv_obj_set_style_text_color(tip, lv_color_black(), 0);
+    lv_label_set_text(tip, text);
+    lv_obj_center(tip);
     g_toastStartTime = millis();
 }
 
@@ -341,14 +308,14 @@ static void showSyncResultToast(bool success) {
 // showResult: true=显示同步结果 toast, false=静默
 bool syncTimeFromNTP(bool showResult) {
     if (!wifiConfigLoaded) {
-        if (showResult) showSyncResultToast(false);
+        if (showResult) showToast("同步失败", 140, 40);
         return false;
     }
 
     bool alreadyConnected = (WiFi.status() == WL_CONNECTED);
     if (alreadyConnected) {
         bool ok = ntpSyncAndWait(5000);
-        if (showResult) showSyncResultToast(ok);
+        if (showResult) showToast(ok ? "同步成功" : "同步失败", 140, 40);
         return ok;
     }
 
@@ -376,7 +343,7 @@ bool syncTimeFromNTP(bool showResult) {
     WiFi.mode(WIFI_OFF);
     setPowerMode(false);
 
-    if (showResult) showSyncResultToast(synced);
+    if (showResult) showToast(synced ? "同步成功" : "同步失败", 140, 40);
     return synced;
 }
 
@@ -384,7 +351,6 @@ bool syncTimeFromNTP(bool showResult) {
 static void performShutdown() {
     board_power_bsp_t *power = get_power_handle();
     epaper_driver_display *driver = get_driver_handle();
-    if (!power || !driver) return;
     lv_obj_t *shutdownPage = lv_obj_create(NULL);
     lv_obj_set_size(shutdownPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(shutdownPage, lv_color_white(), 0);
@@ -416,15 +382,6 @@ static void checkAlarmFire() {
     if (!alarmEnabled) return;
     if (currentState == STATE_ALARM_FIRE) return;  // 已在响铃
 
-    // 构建缓存 / 导航锁定期间禁止触发闹钟：
-    //   - g_busyBuilding：reader.open() 正在扫描章节/排版，LVGL 页面处于过渡态
-    //   - g_navLocked：safeNavLoad 正在执行 lv_scr_load_anim 异步动画
-    // 此时若调用 createAlarmFirePage() + lv_scr_load() 会与正在进行的页面切换
-    // 竞争活动屏幕，导致 LVGL 内部状态损坏（use-after-free / 双重删除）。
-    // 闹钟时间匹配会持续 60 秒，等构建/导航完成后下一秒仍可触发。
-    if (g_busyBuilding.load()) return;
-    if (g_navLocked.load()) return;
-
     struct tm timeinfo;
     if (!getLocalTime(&timeinfo, 0)) return;  // 时间未同步，跳过
 
@@ -447,14 +404,12 @@ static void checkAlarmFire() {
         lockScreenLowPower = false;
         setPowerMode(false);
         board_power_bsp_t *p = get_power_handle();
-        if (p) { p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON(); }
+        p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON();
         epaper_driver_display *drv = get_driver_handle();
-        if (drv) {
-            drv->EPD_Init();
-            drv->EPD_Clear();
-            drv->EPD_DisplayPartBaseImage();
-            drv->EPD_Init_Partial();
-        }
+        drv->EPD_Init();
+        drv->EPD_Clear();
+        drv->EPD_DisplayPartBaseImage();
+        drv->EPD_Init_Partial();
         audioInitialized = false;
         if (!sdMounted) {
             sdMounted = mountSDCard();
@@ -466,11 +421,6 @@ static void checkAlarmFire() {
     currentState = STATE_ALARM_FIRE;
     createAlarmFirePage();
     lv_scr_load(alarmFirePage);
-    // 此时 alarmFirePage 已是活动屏幕，可安全删除锁屏页面
-    // （之前在 lv_scr_load 之前删除会误删活动屏幕导致崩溃）
-    if (lockScreenPage) {
-        lv_obj_del(lockScreenPage); lockScreenPage = NULL;
-    }
     lv_refr_now(NULL);
     lvgl_port_force_full_refresh();
     lastActivityTime = millis();  // 重置活动时间，避免触发自动锁屏/关机
@@ -511,13 +461,10 @@ void setup() {
     delay(100);
     delay(500);
 
-    // 深度睡眠唤醒后，BUTTON_PWR 被设置为 RTC GPIO hold 状态（见 EnterDeepSleepKeepDisplay），
-    // pinMode 不会自动释放 RTC hold，需要手动调用 rtc_gpio_hold_dis + rtc_gpio_deinit
-    // 才能让 digitalRead 读到正确的电平。
-    // 上电复位（非 Deep Sleep 唤醒）时 rtc_gpio_hold_dis 是 no-op，无副作用。
-    // 注意：rtc_gpio_hold_is_valid_gpio 在 Arduino ESP32 core 中未暴露（仅 ESP-IDF 内部使用），
-    // 但只要 rtc_gpio_is_valid_gpio 为 true，rtc_gpio_hold_dis / rtc_gpio_deinit
-    // 在该引脚上调用都是安全的。
+    i2c_master_Init();
+
+    // 深度睡眠唤醒后 BUTTON_PWR 处于 RTC GPIO hold 状态（见 EnableDeepLowPowerMode），
+    // 需释放 hold 才能让按键恢复正常工作。
     #if defined(CONFIG_RTC_GPIO_SUPPORTED) || defined(ARDUINO_ARCH_ESP32)
     if (rtc_gpio_is_valid_gpio((gpio_num_t)BUTTON_PWR)) {
         rtc_gpio_hold_dis((gpio_num_t)BUTTON_PWR);
@@ -591,20 +538,11 @@ void setup() {
     }
 
     createMainPage();
-    lv_scr_load_anim(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+    lv_scr_load(mainPage);
 
     // 启动后降频至 80MHz 节能
     setPowerMode(false);
     lastActivityTime = millis();
-
-    // btnTimerCb 在 g_bootComplete == true 之前根本不调用 tick()，
-    // 所以此处清空事件标志只是双保险（防御性兜底，正常情况下标志本就是 false）。
-    btnPwr.clickPending.exchange(false);
-    btnPwr.longPressPending.exchange(false);
-    btnPwr.doubleClickPending.exchange(false);
-    btnBoot.clickPending.exchange(false);
-    btnBoot.longPressPending.exchange(false);
-    btnBoot.doubleClickPending.exchange(false);
 
     // 主页已显示 + 按键采样已开放
     g_bootComplete = true;
@@ -651,11 +589,9 @@ void loop() {
         // 锁屏低功耗：关 Audio + 降 CPU（不关 VBAT 和 EPD，避免 brownout 复位）
         if (!lockScreenLowPower) {
             board_power_bsp_t *power = get_power_handle();
-            if (power) {
-                power->POWER_EPD_OFF();
-                power->POWER_Audio_OFF();
-                power->EnterLowPowerMode();
-            }
+            power->POWER_EPD_OFF();
+            power->POWER_Audio_OFF();
+            power->EnterLowPowerMode();
             lockScreenLowPower = true;
         }
         // 闹钟启用时需要 1 秒精度检测，用短 delay；
@@ -687,7 +623,7 @@ void loop() {
             deleteSuccessPage = NULL;
             currentState = STATE_BOOKSHELF;
             createBookshelfPage();
-            safeNavLoad(shelfPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(shelfPage);
         }
     }
 
@@ -735,7 +671,7 @@ void loop() {
             WiFi.mode(WIFI_STA);
             wifiAPIP = WiFi.localIP().toString();
             // 更新 IP 显示
-            if (transferIPLabel && lv_obj_is_valid(transferIPLabel)) {
+            if (transferIPLabel) {
                 String ipText = String("IP: ") + wifiAPIP;
                 lv_label_set_text(transferIPLabel, ipText.c_str());
             }
@@ -745,7 +681,7 @@ void loop() {
     }
 
     // 锁屏状态下跳过电池检测以降低功耗
-    if (batteryLabel != NULL && currentState != STATE_LOCKSCREEN) {
+    if (currentState != STATE_LOCKSCREEN) {
         if (elapsed(lastBatteryUpdate) > BATTERY_UPDATE_INTERVAL) {
             updateBatteryDisplay();
             lastBatteryUpdate = millis();
@@ -793,31 +729,14 @@ static void handlePwrDoubleClick() {
     case STATE_READER:
         if (!reader.isOpen()) break;
         saveBookmark(currentBookPath, reader.getCurrentOffset());
-        if (g_toastOverlay) { lv_obj_del(g_toastOverlay); g_toastOverlay = NULL; }
-        g_toastOverlay = safeOverlayCreate();
-        if (g_toastOverlay) {
-            lv_obj_set_size(g_toastOverlay, 120, 28);
-            lv_obj_set_style_bg_color(g_toastOverlay, lv_color_white(), 0);
-            lv_obj_set_style_border_width(g_toastOverlay, 1, 0);
-            lv_obj_set_style_border_color(g_toastOverlay, lv_color_black(), 0);
-            lv_obj_set_style_radius(g_toastOverlay, 4, 0);
-            lv_obj_center(g_toastOverlay);
-            lv_obj_t *tip = lv_label_create(g_toastOverlay);
-            if (tip) {
-                lv_obj_set_style_text_font(tip, &APP_FONT, 0);
-                lv_obj_set_style_text_color(tip, lv_color_black(), 0);
-                lv_label_set_text(tip, "书签已添加");
-                lv_obj_center(tip);
-            }
-            g_toastStartTime = millis();
-        }
+        showToast("书签已添加", 120, 28);
         break;
     case STATE_MAIN:
     case STATE_HELP:
         helpCurrentPage = 0;
         currentState = STATE_HELP;
         createHelpPage();
-        safeNavLoad(helpPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(helpPage);
         break;
     default: break;
     }
@@ -831,7 +750,7 @@ static void handlePwrShortPress() {
         stopAlarmSound();
         currentState = STATE_MAIN;
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
         break;
@@ -841,14 +760,13 @@ static void handlePwrShortPress() {
             createHelpPage();
             lv_refr_now(NULL);
             lvgl_port_force_full_refresh();
-            safeNavLoad(helpPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(helpPage);
         } else {
             currentState = STATE_MAIN;
             createMainPage();
             lv_refr_now(NULL);
             lvgl_port_force_full_refresh();
-            safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-            if (helpPage && lv_scr_act() != helpPage) { lv_obj_del(helpPage); helpPage = NULL; }
+            lv_scr_load(mainPage);
         }
         break;
     case STATE_LOCKSCREEN:
@@ -858,31 +776,21 @@ static void handlePwrShortPress() {
         setPowerMode(false);
         {
             board_power_bsp_t *p = get_power_handle();
-            if (p) { p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON(); }
-            // 锁屏期间 EPD 电源被切断（POWER_EPD_OFF），SSD1681 控制器内部状态
-            // （LUT、RAM、配置寄存器）全部丢失。仅恢复供电不够，必须重新执行
-            // EPD_Init() + EPD_Init_Partial() 恢复 LUT 和控制器配置，
-            // 否则后续 EPD_DisplayPart() 刷新会白屏（数据写入未配置的控制器）
+            p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON();
+            // SSD1681 断电后 LUT/RAM/配置寄存器与 Base Image 全部丢失，需重新初始化
             epaper_driver_display *drv = get_driver_handle();
-            if (drv) {
-                // EPD 断电后 SSD1681 的 Base Image RAM（0x26）丢失，
-                // 必须重新写入 Base Image，否则首次局部刷新会与屏保画面比较产生残影
-                drv->EPD_Init();
-                drv->EPD_Clear();
-                drv->EPD_DisplayPartBaseImage();
-                drv->EPD_Init_Partial();
-            }
-        audioInitialized = false;  // 音频电源刚恢复，需要重新初始化
+            drv->EPD_Init();
+            drv->EPD_Clear();
+            drv->EPD_DisplayPartBaseImage();
+            drv->EPD_Init_Partial();
+            audioInitialized = false;
         }
         if (!sdMounted) {
             sdMounted = mountSDCard();
             if (sdMounted) scanBookshelf();
         }
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-        if (lockScreenPage && lv_scr_act() != lockScreenPage) {
-            lv_obj_del(lockScreenPage); lockScreenPage = NULL;
-        }
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
         break;
@@ -890,7 +798,7 @@ static void handlePwrShortPress() {
         currentState = STATE_SELECT;
         selectIndex = 0;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_SELECT:
         selectIndex = (selectIndex + 1) % SELECT_ITEM_COUNT;
@@ -1006,7 +914,7 @@ static void handlePwrLongPress() {
         stopAlarmSound();
         currentState = STATE_MAIN;
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
         break;
@@ -1028,7 +936,7 @@ static void handlePwrLongPress() {
             currentState = STATE_BOOKSHELF;
             selectedBookIndex = 0;
             createBookshelfPage();
-            safeNavLoad(shelfPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(shelfPage);
         } else if (selectIndex == 1) {
             // 音乐 → 直接进入音乐列表
             ensureAudioInit();
@@ -1036,13 +944,13 @@ static void handlePwrLongPress() {
             musicPlayer.scanFolder("/music");
             loadMusicCache();
             createMusicListPage();
-            safeNavLoad(musicListPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicListPage);
         } else {
             // 设置 → 进入设置页面（关机/锁屏/同步时间/WiFi传输/闹钟）
             currentState = STATE_SETTINGS;
             settingsSelectedIndex = 0;
             createSettingsPage();
-            safeNavLoad(settingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(settingsPage);
         }
         break;
     case STATE_SETTINGS:
@@ -1132,50 +1040,14 @@ static void handlePwrLongPress() {
                         lv_obj_del(connPage);
                         lv_refr_now(NULL);
                         lvgl_port_force_full_refresh();
-                        // toast 提示具体原因
-                        if (g_toastOverlay) { lv_obj_del(g_toastOverlay); g_toastOverlay = NULL; }
-                        g_toastOverlay = safeOverlayCreate();
-                        if (g_toastOverlay) {
-                            int boxW = isPasswordError ? 180 : 190;
-                            lv_obj_set_size(g_toastOverlay, boxW, 40);
-                            lv_obj_set_style_bg_color(g_toastOverlay, lv_color_white(), 0);
-                            lv_obj_set_style_border_width(g_toastOverlay, 1, 0);
-                            lv_obj_set_style_border_color(g_toastOverlay, lv_color_black(), 0);
-                            lv_obj_set_style_radius(g_toastOverlay, 4, 0);
-                            lv_obj_center(g_toastOverlay);
-                            lv_obj_t *tip = lv_label_create(g_toastOverlay);
-                            if (tip) {
-                                lv_obj_set_style_text_font(tip, &APP_FONT, 0);
-                                lv_obj_set_style_text_color(tip, lv_color_black(), 0);
-                                lv_label_set_text(tip, reason);
-                                lv_obj_center(tip);
-                            }
-                            g_toastStartTime = millis();
-                        }
+                        showToast(reason, isPasswordError ? 180 : 190, 40);
                     } else {
                         // 非密码错误且未达 3 次：返回设置页，显示失败计数
                         createSettingsPage();
                         lv_obj_del(connPage);
-                        safeNavLoad(settingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-                        if (g_toastOverlay) { lv_obj_del(g_toastOverlay); g_toastOverlay = NULL; }
-                        g_toastOverlay = safeOverlayCreate();
-                        if (g_toastOverlay) {
-                            lv_obj_set_size(g_toastOverlay, 160, 40);
-                            lv_obj_set_style_bg_color(g_toastOverlay, lv_color_white(), 0);
-                            lv_obj_set_style_border_width(g_toastOverlay, 1, 0);
-                            lv_obj_set_style_border_color(g_toastOverlay, lv_color_black(), 0);
-                            lv_obj_set_style_radius(g_toastOverlay, 4, 0);
-                            lv_obj_center(g_toastOverlay);
-                            lv_obj_t *tip = lv_label_create(g_toastOverlay);
-                            if (tip) {
-                                lv_obj_set_style_text_font(tip, &APP_FONT, 0);
-                                lv_obj_set_style_text_color(tip, lv_color_black(), 0);
-                                String failMsg = "WiFi \u8fde\u63a5\u5931\u8d25 (" + String(wifiFailCount) + "/3)";
-                                lv_label_set_text(tip, failMsg.c_str());
-                                lv_obj_center(tip);
-                            }
-                            g_toastStartTime = millis();
-                        }
+                        lv_scr_load(settingsPage);
+                        String failMsg = "WiFi \u8fde\u63a5\u5931\u8d25 (" + String(wifiFailCount) + "/3)";
+                        showToast(failMsg.c_str(), 160, 40);
                     }
                 }
             } else {
@@ -1193,7 +1065,7 @@ static void handlePwrLongPress() {
             currentState = STATE_ALARM;
             alarmSelectedIndex = 0;
             createAlarmPage();
-            safeNavLoad(alarmPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(alarmPage);
         }
         break;
     case STATE_ALARM:
@@ -1217,12 +1089,12 @@ static void handlePwrLongPress() {
             // 正在播放 → 进入播放器页面
             currentState = STATE_MUSIC_PLAY;
             createMusicPlayPage();
-            safeNavLoad(musicPlayPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicPlayPage);
         } else {
             // 全部音乐 → 进入列表
             currentState = STATE_MUSIC_LIST;
             createMusicListPage();
-            safeNavLoad(musicListPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicListPage);
         }
         break;
     case STATE_MUSIC_LIST:
@@ -1234,14 +1106,14 @@ static void handlePwrLongPress() {
             saveMusicCache();
             currentState = STATE_MUSIC_PLAY;
             createMusicPlayPage();
-            safeNavLoad(musicPlayPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicPlayPage);
         }
         break;
     case STATE_MUSIC_PLAY:
         // PWR 长按：进入设置
         currentState = STATE_MUSIC_SETTINGS;
         createMusicSettingsPage();
-        safeNavLoad(musicSettingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(musicSettingsPage);
         break;
     case STATE_MUSIC_SETTINGS:
         // PWR 长按：确认（音量特殊处理：不重建页面，只更新文字）
@@ -1263,7 +1135,7 @@ static void handlePwrLongPress() {
             // 返回播放器
             currentState = STATE_MUSIC_PLAY;
             createMusicPlayPage();
-            safeNavLoad(musicPlayPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicPlayPage);
         } else if (musicSettingsFocus == 3) {
             // 退出播放 → 返回音乐列表
             musicPlayer.stop();
@@ -1271,14 +1143,14 @@ static void handlePwrLongPress() {
             saveMusicCache();
             currentState = STATE_MUSIC_LIST;
             createMusicListPage();
-            safeNavLoad(musicListPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicListPage);
         }
         break;
     case STATE_BOOKSHELF:
         if (bookList.empty()) {
             currentState = STATE_MAIN;
             createMainPage();
-            safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(mainPage);
             break;
         }
         if (selectedBookIndex >= (int)bookList.size()) selectedBookIndex = (int)bookList.size() - 1;
@@ -1291,53 +1163,44 @@ static void handlePwrLongPress() {
             Serial.printf("[BOOK] path='%s' len=%d\n", bookPath.c_str(), bookPath.length());
             Serial.printf("[BOOK] SD.exists(path)=%d\n", SD_MMC.exists(bookPath));
             Serial.printf("[BOOK] freeHeap=%u freePsram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
-            if (g_loadingTip) { lv_obj_del(g_loadingTip); g_loadingTip = NULL; }
+            lv_obj_del(g_loadingTip); g_loadingTip = NULL;
             bool needBuild = !SD_MMC.exists(ChapterManager::deriveCachePath(bookPath));
             Serial.printf("[BOOK] needBuild=%d\n", needBuild);
             bool opened;
             if (needBuild) {
-                g_loadingTip = safeOverlayCreate();
-                lv_obj_t *pctLabel = NULL;
-                lv_obj_t *barLabel = NULL;
-                if (g_loadingTip) {
-                    lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
-                    lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
-                    lv_obj_set_style_pad_all(g_loadingTip, 5, 0);
-                    lv_obj_t *title = lv_label_create(g_loadingTip);
-                    lv_obj_set_style_text_font(title, &APP_FONT, 0);
-                    lv_obj_set_style_text_color(title, lv_color_black(), 0);
-                    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-                    lv_label_set_text_fmt(title, "正在打开...\n%s", bookName.c_str());
-                    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 15);
-                    lv_obj_t *desc = lv_label_create(g_loadingTip);
-                    lv_obj_set_style_text_font(desc, &APP_FONT, 0);
-                    lv_obj_set_style_text_color(desc, lv_color_black(), 0);
-                    lv_label_set_text(desc, "首次打开，正在扫描章节");
-                    lv_obj_align(desc, LV_ALIGN_TOP_MID, 0, 70);
-                    pctLabel = lv_label_create(g_loadingTip);
-                    lv_obj_set_style_text_font(pctLabel, &APP_FONT, 0);
-                    lv_obj_set_style_text_color(pctLabel, lv_color_black(), 0);
-                    lv_label_set_text(pctLabel, "0%");
-                    lv_obj_align(pctLabel, LV_ALIGN_TOP_MID, 0, 110);
-                    barLabel = lv_label_create(g_loadingTip);
-                    lv_obj_set_style_text_font(barLabel, &APP_FONT, 0);
-                    lv_obj_set_style_text_color(barLabel, lv_color_black(), 0);
-                    lv_label_set_text(barLabel, "[          ]");
-                    lv_obj_align(barLabel, LV_ALIGN_TOP_MID, 0, 140);
-                    lv_refr_now(NULL);
-                    lvgl_port_force_full_refresh();
-                }
+                g_loadingTip = lv_obj_create(lv_layer_top());
+                lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
+                lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
+                lv_obj_set_style_pad_all(g_loadingTip, 5, 0);
+                lv_obj_t *title = lv_label_create(g_loadingTip);
+                lv_obj_set_style_text_font(title, &APP_FONT, 0);
+                lv_obj_set_style_text_color(title, lv_color_black(), 0);
+                lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+                lv_label_set_text_fmt(title, "正在打开...\n%s", bookName.c_str());
+                lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 15);
+                lv_obj_t *desc = lv_label_create(g_loadingTip);
+                lv_obj_set_style_text_font(desc, &APP_FONT, 0);
+                lv_obj_set_style_text_color(desc, lv_color_black(), 0);
+                lv_label_set_text(desc, "首次打开，正在扫描章节");
+                lv_obj_align(desc, LV_ALIGN_TOP_MID, 0, 70);
+                lv_obj_t *pctLabel = lv_label_create(g_loadingTip);
+                lv_obj_set_style_text_font(pctLabel, &APP_FONT, 0);
+                lv_obj_set_style_text_color(pctLabel, lv_color_black(), 0);
+                lv_label_set_text(pctLabel, "0%");
+                lv_obj_align(pctLabel, LV_ALIGN_TOP_MID, 0, 110);
+                lv_obj_t *barLabel = lv_label_create(g_loadingTip);
+                lv_obj_set_style_text_font(barLabel, &APP_FONT, 0);
+                lv_obj_set_style_text_color(barLabel, lv_color_black(), 0);
+                lv_label_set_text(barLabel, "[          ]");
+                lv_obj_align(barLabel, LV_ALIGN_TOP_MID, 0, 140);
+                lv_refr_now(NULL);
+                lvgl_port_force_full_refresh();
                 setPowerMode(true);
-                g_busyBuilding = true;
                 opened = reader.open(bookPath, &APP_FONT,
                                 SCREEN_WIDTH, SCREEN_HEIGHT,
                                 LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN,
                                 [pctLabel, barLabel](int done, int total) {
-                                    if (!pctLabel || !barLabel) return;
-                                    if (!lv_obj_is_valid(pctLabel) || !lv_obj_is_valid(barLabel)) return;
-                                    int percent = 0;
-                                    if (total > 0) percent = (int)((int64_t)done * 100 / total);
-                                    if (percent > 100) percent = 100;
+                                    int percent = (total > 0) ? (int)((int64_t)done * 100 / total) : 0;
                                     lv_label_set_text_fmt(pctLabel, "%d%%", percent);
                                     const int barLen = 10;
                                     int filled = (percent * barLen) / 100;
@@ -1348,25 +1211,21 @@ static void handlePwrLongPress() {
                                     lv_refr_now(NULL);
                                 });
             } else {
-                g_loadingTip = safeOverlayCreate();
-                if (g_loadingTip) {
-                    lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
-                    lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
-                    lv_obj_t *lbl = lv_label_create(g_loadingTip);
-                    lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
-                    lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
-                    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-                    lv_label_set_text_fmt(lbl, "正在打开...\n%s", bookName.c_str());
-                    lv_obj_center(lbl);
-                    lv_refr_now(NULL);
-                }
+                g_loadingTip = lv_obj_create(lv_layer_top());
+                lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
+                lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
+                lv_obj_t *lbl = lv_label_create(g_loadingTip);
+                lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
+                lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+                lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+                lv_label_set_text_fmt(lbl, "正在打开...\n%s", bookName.c_str());
+                lv_obj_center(lbl);
+                lv_refr_now(NULL);
                 setPowerMode(true);
-                g_busyBuilding = true;
                 opened = reader.open(bookPath, &APP_FONT,
                                 SCREEN_WIDTH, SCREEN_HEIGHT,
                                 LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN);
             }
-            g_busyBuilding = false;
             setPowerMode(false);
             Serial.printf("[BOOK] reader.open returned=%d\n", opened);
             Serial.printf("[BOOK] after open freeHeap=%u freePsram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
@@ -1378,36 +1237,34 @@ static void handlePwrLongPress() {
                 createReaderPage();
                 Serial.printf("[BOOK] displayCurrentPage...\n");
                 displayCurrentPage();
-                Serial.printf("[BOOK] safeNavLoad...\n");
-                safeNavLoad(readerPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                Serial.printf("[BOOK] switch to reader page...\n");
+                lv_scr_load(readerPage);
                 Serial.printf("[BOOK] cleanup loadingTip...\n");
-                if (g_loadingTip) { lv_obj_del(g_loadingTip); g_loadingTip = NULL; }
+                lv_obj_del(g_loadingTip); g_loadingTip = NULL;
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
                 Serial.printf("[BOOK] open flow DONE\n");
             } else {
                 Serial.printf("[BOOK] open FAILED -> back to shelf\n");
-                if (g_loadingTip) { lv_obj_del(g_loadingTip); g_loadingTip = NULL; }
+                lv_obj_del(g_loadingTip); g_loadingTip = NULL;
                 currentState = STATE_BOOKSHELF;
                 createBookshelfPage();
-                safeNavLoad(shelfPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                lv_scr_load(shelfPage);
             }
         }
         break;
     case STATE_READER:
         currentState = STATE_MENU;
         if (selectedBookIndex >= (int)bookList.size() || selectedBookIndex < 0) selectedBookIndex = 0;
-        currentBookName = (selectedBookIndex < (int)bookList.size()) ? bookList[selectedBookIndex].name : "";
-        currentBookPath = (selectedBookIndex < (int)bookList.size()) ? bookList[selectedBookIndex].path : "";
+        currentBookName = bookList[selectedBookIndex].name;
+        currentBookPath = bookList[selectedBookIndex].path;
         createMenuPage();
-        safeNavLoad(menuPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(menuPage);
         break;
     case STATE_MENU:
         switch (menuSelectedIndex) {
         case 0:
             if (reader.isOpen()) {
-                cleanupChapterGroupPage();
-                cleanupChapterSelectPage();
                 totalChapterCount = reader.chapterMgr.getCount();
                 uint32_t curCh = reader.getCurrentChapterIndex();
                 chapterGroupIndex = (int)(curCh / CHAPTERS_PER_GROUP);
@@ -1419,7 +1276,7 @@ static void handlePwrLongPress() {
                 chapterSelectSelected = (int)(curCh % CHAPTERS_PER_GROUP);
                 currentState = STATE_CHAPTER_GROUP;
                 createChapterGroupPage();
-                safeNavLoad(chapterGroupPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                lv_scr_load(chapterGroupPage);
             }
             break;
         case 1:
@@ -1427,7 +1284,7 @@ static void handlePwrLongPress() {
             selectedBookmarkIndex = 0;
             currentState = STATE_BOOKMARK;
             createBookmarkPage();
-            safeNavLoad(bookmarkPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(bookmarkPage);
             break;
         case 2: {
             bool deleted = false;
@@ -1443,7 +1300,7 @@ static void handlePwrLongPress() {
             } else {
                 currentState = STATE_BOOKSHELF;
                 createBookshelfPage();
-                safeNavLoad(shelfPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                lv_scr_load(shelfPage);
             }
             break;
         }
@@ -1459,7 +1316,7 @@ static void handlePwrLongPress() {
                 displayCurrentPage();
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
-                safeNavLoad(readerPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                lv_scr_load(readerPage);
             }
         }
         break;
@@ -1467,7 +1324,7 @@ static void handlePwrLongPress() {
         if (!reader.chapterMgr.isPSRAMLoaded()) reader.chapterMgr.loadToPSRAM();
         currentState = STATE_CHAPTER_SELECT;
         createChapterSelectPage();
-        safeNavLoad(chapterSelectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(chapterSelectPage);
         break;
     case STATE_CHAPTER_SELECT:
         if (chapterSelectCount > 0 && chapterSelectSelected >= 0
@@ -1487,12 +1344,10 @@ static void handlePwrLongPress() {
                 currentState = STATE_READER;
                 createReaderPage();
                 displayCurrentPage();
-                safeNavLoad(readerPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                lv_scr_load(readerPage);
                 lv_obj_del(jumpOverlay);
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
-                cleanupChapterGroupPage();
-                cleanupChapterSelectPage();
             } else {
                 lv_obj_del(jumpOverlay);
             }
@@ -1513,7 +1368,7 @@ static void handleBootDoubleClick() {
                 else selectedBookmarkIndex = 0;
             }
             createBookmarkPage();
-            safeNavLoad(bookmarkPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(bookmarkPage);
             lv_refr_now(NULL);
         }
         break;
@@ -1529,7 +1384,7 @@ static void handleBootShortPress() {
         stopAlarmSound();
         currentState = STATE_MAIN;
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
         break;
@@ -1563,7 +1418,7 @@ static void handleBootShortPress() {
         // BOOT 短按：返回选择页
         currentState = STATE_SELECT;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_MUSIC_LIST:
         // BOOT 短按：切换选中（同 PWR 短按）
@@ -1646,7 +1501,7 @@ static void handleBootLongPress() {
         stopAlarmSound();
         currentState = STATE_MAIN;
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
         break;
@@ -1654,31 +1509,31 @@ static void handleBootLongPress() {
         reader.close();
         currentState = STATE_BOOKSHELF;
         createBookshelfPage();
-        safeNavLoad(shelfPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(shelfPage);
         break;
     case STATE_MENU:
         currentState = STATE_READER;
-        safeNavLoad(readerPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(readerPage);
         break;
     case STATE_BOOKSHELF:
         // 书架 BOOT 长按返回选择页
         currentState = STATE_SELECT;
         selectIndex = 0;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_SELECT:
         // BOOT 长按：返回主页（WiFi传输已移至设置页面）
         currentState = STATE_MAIN;
         createMainPage();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         break;
     case STATE_SETTINGS:
         // BOOT 长按：返回选择页
         currentState = STATE_SELECT;
         selectIndex = 0;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_ALARM:
         // BOOT 长按：选中"时/分"时向上递减数字，选中"开关"时返回设置页
@@ -1687,7 +1542,7 @@ static void handleBootLongPress() {
             currentState = STATE_SETTINGS;
             settingsSelectedIndex = 0;
             createSettingsPage();
-            safeNavLoad(settingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(settingsPage);
         } else if (alarmSelectedIndex == 1) {
             // 时：递减（循环 0-23）
             alarmHour = (alarmHour + 23) % 24;
@@ -1710,7 +1565,7 @@ static void handleBootLongPress() {
         createSettingsPage();
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        safeNavLoad(settingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(settingsPage);
         break;
     case STATE_TRANSFER:
         // BOOT 长按：退出传输模式，断开 WiFi，返回设置页
@@ -1721,13 +1576,13 @@ static void handleBootLongPress() {
         createSettingsPage();
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        safeNavLoad(settingsPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(settingsPage);
         break;
     case STATE_MUSIC_MAIN:
         // BOOT 长按：返回选择页
         currentState = STATE_SELECT;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_MUSIC_LIST:
         // BOOT 长按：返回选择页
@@ -1735,7 +1590,7 @@ static void handleBootLongPress() {
         setPowerMode(false);
         currentState = STATE_SELECT;
         createSelectPage();
-        safeNavLoad(selectPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(selectPage);
         break;
     case STATE_MUSIC_PLAY:
         // BOOT 长按：上一曲
@@ -1759,7 +1614,7 @@ static void handleBootLongPress() {
             saveMusicCache();
             currentState = STATE_MUSIC_LIST;
             createMusicListPage();
-            safeNavLoad(musicListPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+            lv_scr_load(musicListPage);
         }
         break;
     case STATE_HELP:
@@ -1767,25 +1622,23 @@ static void handleBootLongPress() {
         createMainPage();
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        safeNavLoad(mainPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(mainPage);
         if (helpPage && lv_scr_act() != helpPage) { lv_obj_del(helpPage); helpPage = NULL; }
         break;
     case STATE_BOOKMARK:
         currentState = STATE_MENU;
         createMenuPage();
-        safeNavLoad(menuPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+        lv_scr_load(menuPage);
         break;
     case STATE_CHAPTER_GROUP:
         currentState = STATE_MENU;
         createMenuPage();
-        safeNavLoad(menuPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-        cleanupChapterGroupPage();
+        lv_scr_load(menuPage);
         break;
     case STATE_CHAPTER_SELECT:
         currentState = STATE_CHAPTER_GROUP;
         createChapterGroupPage();
-        safeNavLoad(chapterGroupPage, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-        cleanupChapterSelectPage();
+        lv_scr_load(chapterGroupPage);
         break;
     default: break;
     }
@@ -1797,21 +1650,6 @@ static void handleBootLongPress() {
 
 void processKeyEvents() {
     if (currentState == STATE_LOADING) return;
-    if (g_busyBuilding) return;
-    if (g_navLocked) return;
-
-    // 启动未完成时（主界面尚未显示）：丢弃所有按键事件。
-    // 注意：必须先把事件标志 exchange 清空再 return，否则标志会一直置位，
-    // 等到启动完成后第一帧 loop() 会把抖动事件当成真实按键触发。
-    if (!g_bootComplete) {
-        btnPwr.clickPending.exchange(false);
-        btnPwr.longPressPending.exchange(false);
-        btnPwr.doubleClickPending.exchange(false);
-        btnBoot.clickPending.exchange(false);
-        btnBoot.longPressPending.exchange(false);
-        btnBoot.doubleClickPending.exchange(false);
-        return;
-    }
 
     // 原子读取并清除事件标志（exchange 保证不丢中断设置的标志）
     bool pwrClick  = btnPwr.clickPending.exchange(false);
@@ -1884,80 +1722,45 @@ void scanBookshelf() {
     root.close();
 }
 
-void safeCleanObj(lv_obj_t **obj) {
-    if (*obj != NULL) {
-        // 安全检查：如果该对象是当前活动屏幕，先导航到临时页再删除
-        if (lv_scr_act() == *obj) {
-            lv_obj_t *tmp = lv_obj_create(NULL);
-            lv_scr_load(tmp);
-            lv_obj_del(*obj);
-            lv_obj_del(tmp);
-        } else {
-            lv_obj_del(*obj);
-        }
-        *obj = NULL;
-    }
-}
-
-// 安全导航加载：加锁防止 lv_scr_load_anim 异步时序导致活动页面被意外删除
-void safeNavLoad(lv_obj_t *page, lv_scr_load_anim_t anim, uint32_t speed, uint32_t delayMs, bool autoDel) {
-    g_navLocked = true;
-    lv_scr_load_anim(page, anim, speed, delayMs, autoDel);
-    // 等待动画完成后再释放锁，防止异步时序问题
-    // 最大等待 500ms 防止长时间阻塞 loop() 中的电池更新/WiFi 处理/自动锁屏
-    uint32_t waitMs = (speed + delayMs) + 10;  // 加 10ms 余量
-    if (waitMs > 500) waitMs = 500;            // 安全上限
-    uint32_t start = millis();
-    while (elapsed(start) < waitMs) {
-        lv_timer_handler();
-        delay(1);
-    }
-    g_navLocked = false;
-}
-
 void updateBookshelfSelection(int oldIndex, int newIndex) {
     if (oldIndex >= 0 && oldIndex < (int)bookItemLabels.size()) {
         lv_obj_t *oldLabel = bookItemLabels[oldIndex];
-        if (oldLabel && lv_obj_is_valid(oldLabel)) {
+        if (oldLabel) {
             lv_obj_set_style_bg_opa(oldLabel, LV_OPA_TRANSP, 0);
             lv_obj_set_style_text_color(oldLabel, lv_color_black(), 0);
         }
     }
     if (newIndex >= 0 && newIndex < (int)bookItemLabels.size()) {
         lv_obj_t *newLabel = bookItemLabels[newIndex];
-        if (newLabel && lv_obj_is_valid(newLabel)) {
+        if (newLabel) {
             lv_obj_set_style_bg_color(newLabel, lv_color_black(), 0);
             lv_obj_set_style_bg_opa(newLabel, LV_OPA_COVER, 0);
             lv_obj_set_style_text_color(newLabel, lv_color_white(), 0);
             prevSelectedBookLabel = newLabel;
         }
     }
-    if (shelfPage && lv_obj_is_valid(shelfPage)) {
-        lv_obj_invalidate(shelfPage);
-    }
+    lv_obj_invalidate(shelfPage);
 }
 
 void updateBookmarkSelection(int oldIndex, int newIndex) {
     if (bookmarkItemLabels.empty()) return;
     if (oldIndex >= 0 && oldIndex < (int)bookmarkItemLabels.size()) {
         lv_obj_t *oldLabel = bookmarkItemLabels[oldIndex];
-        if (oldLabel && lv_obj_is_valid(oldLabel)) {
+        if (oldLabel) {
             lv_obj_set_style_bg_opa(oldLabel, LV_OPA_TRANSP, 0);
             lv_obj_set_style_text_color(oldLabel, lv_color_black(), 0);
         }
     }
     if (newIndex >= 0 && newIndex < (int)bookmarkItemLabels.size()) {
         lv_obj_t *newLabel = bookmarkItemLabels[newIndex];
-        if (newLabel && lv_obj_is_valid(newLabel)) {
+        if (newLabel) {
             lv_obj_set_style_bg_color(newLabel, lv_color_black(), 0);
             lv_obj_set_style_bg_opa(newLabel, LV_OPA_COVER, 0);
             lv_obj_set_style_text_color(newLabel, lv_color_white(), 0);
             prevSelectedBookmarkLabel = newLabel;
         }
     }
-    if (bookmarkPage && lv_obj_is_valid(bookmarkPage)) {
-        lv_obj_invalidate(bookmarkPage);
-    }
+    lv_obj_invalidate(bookmarkPage);
 }
 
 void displayCurrentPage() {
@@ -1976,7 +1779,7 @@ void displayCurrentPage() {
 
 void updateMenuSelection() {
     for (int i = 0; i < MENU_OPTION_COUNT; i++) {
-        if (menuOptionLabels[i] == NULL || !lv_obj_is_valid(menuOptionLabels[i])) {
+        if (menuOptionLabels[i] == NULL) {
             menuOptionLabels[i] = NULL;
             continue;
         }
@@ -1989,33 +1792,11 @@ void updateMenuSelection() {
             lv_obj_set_style_text_color(menuOptionLabels[i], lv_color_black(), 0);
         }
     }
-    if (menuPage && lv_obj_is_valid(menuPage)) {
-        lv_obj_invalidate(menuPage);
-    }
+    lv_obj_invalidate(menuPage);
 }
 
 void updateBatteryDisplay() {
-    if (batteryLabel == NULL) return;
-    if (!lv_obj_is_valid(batteryLabel)) {
-        batteryLabel = NULL;
-        return;
-    }
-    board_power_bsp_t *power = get_power_handle();
-    if (power == NULL) return;
-    float voltage = power->getBatteryVoltage();
-    uint8_t percent = power->getBatteryPercent();
-
-    // 校验硬件返回值边界：ADC 采样全部失败时 voltage 返回 0.0（lastDisplayVoltage 初值），
-    // 此时显示 "0% / 0.00V" 会误导用户以为电池耗尽。
-    // 锂电池合理电压范围：BAT_VOLTAGE_MIN（保护板截止）~ BAT_VOLTAGE_MAX（充电中上限），
-    // 超出此范围说明硬件读取异常，跳过本次更新保持上次有效显示。
-    if (voltage < BAT_VOLTAGE_MIN || voltage > BAT_VOLTAGE_MAX) {
-        Serial.printf("[BAT] skip update: voltage=%.2fV out of range\n", voltage);
-        return;
-    }
-    // percent 理论上已被 voltageToPercent 钳位到 [0,100]，此处二次保护
-    if (percent > 100) percent = 100;
-
+    uint8_t percent = get_power_handle()->getBatteryPercent();
     String text = "电量: ";
     text += String(percent) + "%";
     lv_label_set_text(batteryLabel, text.c_str());

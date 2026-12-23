@@ -10,7 +10,6 @@ extern "C" {
 #endif
 
 void lvgl_port_init(void);
-void lvgl_port_deinit(void);
 void lvgl_port_force_full_refresh(void);
 board_power_bsp_t* get_power_handle(void);
 epaper_driver_display* get_driver_handle(void);
