@@ -7,6 +7,7 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include "upload_html.h"
+#include "TextImport.h"
 #include "provisioning_html.h"
 
 extern void updateBatteryDisplay();
@@ -16,6 +17,7 @@ extern void scanBookshelf();
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufPos = 0;
 static bool uploadWriteFailed = false;  // 跟踪 SD 写入是否失败
+static String lastUploadBookPath;       // 本次上传的书籍原文件路径（供后台导入处理）
 
 static void uploadResetBuf() {
     free(uploadBuf);
@@ -1037,12 +1039,11 @@ void createBookshelfPage() {
     }
 }
 
-lv_obj_t *lineLabels[MAX_PAGE_LINES] = {NULL};
+std::vector<lv_obj_t*> lineLabels;
 
 void createReaderPage() {
     Serial.printf("[BOOK] createReaderPage: enter\n");
-    // 重置旧 label 指针，页面常驻并由 lv_obj_clean() 重建内容（I1）
-    for (int i = 0; i < MAX_PAGE_LINES; i++) lineLabels[i] = NULL;
+    lineLabels.clear();
 
     if (readerPage) {
         lv_obj_clean(readerPage);
@@ -1059,39 +1060,37 @@ void createReaderPage() {
     Serial.printf("[BOOK] createReaderPage: nLines=%d fontLH=%d labelW=%d\n",
                   nLines, fontLH, labelW);
 
-    for (int i = 0; i < nLines && i < MAX_PAGE_LINES; i++) {
+    lineLabels.resize(nLines, NULL);
+    for (int i = 0; i < nLines; i++) {
         lineLabels[i] = lv_label_create(readerPage);
         lv_obj_set_style_text_font(lineLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(lineLabels[i], lv_color_black(), 0);
         lv_obj_set_size(lineLabels[i], labelW, fontLH);
-        // 排版限宽与 labelW 同源（I2）；CLIP 仅作为 label 控件的显示边界，
-        // 保证异常超宽时不换行破坏行布局、也不以 "..." 替换字符
+        // 排版期已用真实 LVGL lv_txt_get_width 实测每行（含两端对齐间距）<= labelW；
+        // CLIP 仅作为控件显示边界，不参与内容裁剪决策
         lv_label_set_long_mode(lineLabels[i], LV_LABEL_LONG_CLIP);
         lv_obj_set_pos(lineLabels[i], LEFT_MARGIN, TOP_MARGIN + i * fontLH);
     }
     Serial.printf("[BOOK] createReaderPage: done\n");
 }
 
-// 使用 CachedPage 数据显示阅读页（含逐行两端对齐）
+// 使用 CachedPage 数据显示阅读页（逐行实测两端对齐）
 void displayReaderPage(const CachedPage& page) {
     if (!readerPage) return;
-    int nLines = reader.getPageLines();
+    int nLines = (int)lineLabels.size();
     int lineStart = 0;
     int totalLen = page.text.length();
     Serial.printf("[BOOK] displayReaderPage: nLines=%d totalLen=%d lineCount=%u\n",
                   nLines, totalLen, page.lineCount);
 
-    for (int i = 0; i < nLines && i < MAX_PAGE_LINES; i++) {
+    for (int i = 0; i < nLines; i++) {
         if (!lineLabels[i]) continue;
-
-        if (i >= page.lineCount) {
+        if (i >= page.lineCount || i >= (int)page.lineLetterSpace.size()) {
             lv_obj_add_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-
         lv_obj_clear_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
 
-        // 提取第 i 行文本
         int nl = page.text.indexOf('\n', lineStart);
         String lineText;
         if (nl >= 0 && nl < totalLen) {
@@ -1105,12 +1104,7 @@ void displayReaderPage(const CachedPage& page) {
         }
 
         lv_label_set_text(lineLabels[i], lineText.c_str());
-        // 排版期与显示期同源字宽（I2），直接应用两端对齐间距
         lv_obj_set_style_text_letter_space(lineLabels[i], page.lineLetterSpace[i], 0);
-    }
-    // 超出 pageLines 的旧 label（如果存在）隐藏
-    for (int i = nLines; i < MAX_PAGE_LINES; i++) {
-        if (lineLabels[i]) lv_obj_add_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
     }
     Serial.printf("[BOOK] displayReaderPage: done\n");
 }
@@ -1778,9 +1772,11 @@ void handleFileUpload() {
         String lowerName = filename;
         lowerName.toLowerCase();
 
+        lastUploadBookPath = "";
         if (lowerName.endsWith(".txt")) {
             if (!SD_MMC.exists("/book")) SD_MMC.mkdir("/book");
-            uploadFile = SD_MMC.open(uniqueFilePath("/book", filename, ".txt"), FILE_WRITE);
+            lastUploadBookPath = uniqueFilePath("/book", filename, ".txt");
+            uploadFile = SD_MMC.open(lastUploadBookPath, FILE_WRITE);
         } else if (lowerName.endsWith(".raw")) {
             // 删除旧的屏保文件，直接覆盖写入新的
             if (SD_MMC.exists("/screensaver.raw")) SD_MMC.remove("/screensaver.raw");
@@ -1800,7 +1796,11 @@ void handleFileUpload() {
             String endLower = String(upload.filename);
             endLower.toLowerCase();
             if (endLower.endsWith(".txt")) {
+                // 原文件已按原字节落盘；编码检测/转 UTF-8 全部交由 ESP32-S3 后台处理
+                String uploadedPath = lastUploadBookPath;
+                lastUploadBookPath = "";
                 scanBookshelf();
+                if (!uploadedPath.isEmpty()) TextImport::startImport(uploadedPath);
             } else if (endLower.endsWith(".raw")) {
                 hasScreenSaver = true;
             } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {

@@ -11,9 +11,6 @@
 #include "user_config.h"
 #include "ChapterManager.h"
 
-// ========== 排版常量 ==========
-#define MAX_PAGE_LINES       ((SCREEN_HEIGHT - TOP_MARGIN - BOTTOM_MARGIN) / 8 + 1)
-
 // ========== 自定义 PSRAM 分配器（强制从 SPI PSRAM 分配） ==========
 template <typename T>
 struct PSRAMAllocator {
@@ -33,15 +30,19 @@ bool operator==(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) { return tru
 template <typename T, typename U>
 bool operator!=(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) { return false; }
 
-// ========== 单页缓存（按需排版，页面常驻内存仅 3 页窗口） ==========
+// ========== 单页缓存（按需排版，常驻仅当前页 + 相邻预取页） ==========
+// 不变量：
+//   [startOffset, endOffset) 为源文件字节区间；endOffset 为 UTF-8 字符边界。
+//   text 中 '\n' 分隔各行（含排版注入的段首缩进与段间空行）。
+//   lineLetterSpace[i] 为第 i 行在真实字体下实测求得的 LVGL letter_space（px），
+//   保证 lv_txt_get_width(line_i, font, letter_space_i) <= maxLineWidth。
 struct CachedPage {
-    String   text;                              // 整页文本（\n 分隔各行）
-    uint32_t startOffset = 0;                   // 此页在文件中的起始字节偏移
-    uint32_t endOffset   = 0;                   // 下一页起始字节偏移
-    uint32_t chapterIndex = 0;                  // 所属章节索引
-    uint8_t  lineLetterSpace[MAX_PAGE_LINES];   // 每行两端对齐的 letter_space (px)
-    uint8_t  lineCount   = 0;                   // 实际行数
-    bool     nextPageIndent = false;            // 下一页是否需要段首缩进
+    String   text;
+    uint32_t startOffset = 0;
+    uint32_t endOffset   = 0;
+    uint32_t chapterIndex = 0;
+    std::vector<int16_t, PSRAMAllocator<int16_t>> lineLetterSpace;
+    uint8_t  lineCount   = 0;
 };
 
 class Reader {
@@ -56,7 +57,7 @@ public:
               std::function<void(int, int)> progressCb = nullptr);
     void close();
 
-    // ========== 翻页（单页窗口 + 有界前探，严格 O(1)） ==========
+    // ========== 翻页（确定性页边界 + 有界反向锚定，严格有界 I/O） ==========
     bool nextPage();
     bool prevPage();
 
@@ -64,7 +65,7 @@ public:
     bool jumpToOffset(uint32_t byteOffset);
     bool jumpToChapter(uint32_t chapterIndex);
 
-    // ========== 缓存管理 ==========
+    // ========== 路径工具 ==========
     static void removeCacheByBookPath(const String& bookPath);
     static String getBookBaseName(const String& fullPath);
     static String utf8SafeSubstring(const String& src, int maxBytes);
@@ -89,27 +90,28 @@ public:
 private:
     struct PageLayoutResult {
         String text;
-        uint32_t nextOffset;
-        uint8_t  lineLetterSpace[MAX_PAGE_LINES];
-        uint8_t  lineCount;
-        bool     nextPageIndent;
+        uint32_t nextOffset = 0;
+        std::vector<int16_t, PSRAMAllocator<int16_t>> lineLetterSpace;
+        std::vector<uint32_t, PSRAMAllocator<uint32_t>> lineStartOffsets;
+        uint8_t lineCount = 0;
     };
 
-    PageLayoutResult layoutPage(uint32_t startOffset, bool startWithIndent = false,
-                                  uint32_t chapterEndOff = 0);
+    // 实测行切分引擎：正向排版与反向锚定共用同一套行边界
+    PageLayoutResult layoutLines(uint32_t startOffset, uint32_t chapterStartOff,
+                                 uint32_t endOff, int maxLines,
+                                 bool collectStarts, bool needLetterSpace);
+    PageLayoutResult layoutPage(uint32_t startOffset, uint32_t chapterStartOff, uint32_t chapterEndOff);
     uint16_t getCharWidth(uint32_t charCode) const;
 
     static bool isLineStartProhibited(uint32_t charCode);
     static bool isLineEndProhibited(uint32_t charCode);
-    uint16_t pullBackLastChar(String& outText, int lineStartPos,
-                               char* pulledBytes, int& pulledByteLen);
-    uint8_t calcLetterSpace(int linePixelWidth, int lineCharCount,
-                             int maxWidth, bool isParagraphEnd) const;
+    static bool isCombiningChar(uint32_t charCode);
+    int16_t calcMeasuredLetterSpace(const String& line, int maxWidth) const;
 
-    // ========== 单页排版与预取 ==========
-    bool preparePage(uint32_t chapterIdx, uint32_t startOffset, bool indent,
+    // ========== 单页缓存与预取 ==========
+    bool preparePage(uint32_t chapterIdx, uint32_t startOffset,
                      uint32_t endOffset, CachedPage& out);
-    bool loadPageAtChapter(uint32_t chapterIdx, uint32_t offset, bool indent);
+    bool loadPageAtChapter(uint32_t chapterIdx, uint32_t offset);
     void prefetchForward();
     bool fillPrevBatch();
     uint32_t chapterStartOf(uint32_t chapterIdx) const;

@@ -57,7 +57,7 @@ extern std::vector<lv_obj_t*> bookItemLabels;
 extern lv_obj_t *prevSelectedBookLabel;
 extern Reader reader;
 extern lv_obj_t *readerPage;
-extern lv_obj_t *lineLabels[MAX_PAGE_LINES];  // 逐行 label（MAX_PAGE_LINES 基于屏幕高度自动计算）
+extern std::vector<lv_obj_t*> lineLabels;     // 逐行 label（行数由真实字体行高与屏幕高度计算）
 // APP_FONT 宏定义在 user_config.h，此处仅声明字体符号供其他文件链接
 extern const lv_font_t siyuan_hei_17;
 extern bool sdMounted;

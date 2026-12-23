@@ -1,8 +1,8 @@
 #include "Reader.h"
 #include "user_config.h"
-#include "esp_task_wdt.h"
-#include <utility>
 #include <cassert>
+#include <cstring>
+#include <utility>
 
 // ========== 调试宏 ==========
 #define READER_DEBUG 0
@@ -12,7 +12,6 @@
   #define RDLOG(...)
 #endif
 
-// 打开书籍流程专用日志（独立开关，便于排查闪退）
 #define BOOK_DEBUG 1
 #if BOOK_DEBUG
   #define BKLOG(fmt, ...) Serial.printf("[BOOK] " fmt "\n", ##__VA_ARGS__)
@@ -20,21 +19,204 @@
   #define BKLOG(...)
 #endif
 
-// ========== 常量 ==========
-#define BUILD_BUF_SIZE      (128 * 1024)
-#define MAX_OUT_TEXT_LEN    8192
-#define JUSTIFY_MIN_RATIO   0.6f    // 行宽低于此比例不参与两端对齐
-
 namespace {
-    // 组合附加符号：附加到前一字形渲染（如 e + U+0301 = é），不单独占宽
-    inline bool isCombiningChar(uint32_t code) {
-        return (code >= 0x0300 && code <= 0x036F) ||
-               (code >= 0x1AB0 && code <= 0x1AFF) ||
-               (code >= 0x1DC0 && code <= 0x1DFF) ||
-               (code >= 0x20D0 && code <= 0x20FF) ||
-               (code >= 0xFE20 && code <= 0xFE2F);
-    }
+
+constexpr int    LINE_BUF_CAP = 1024;   // 单行 UTF-8 缓冲上限（190px 屏单行最多约 191 个 1px 字形）
+constexpr size_t IO_BUF_SIZE  = 512;
+
+inline int utf8SeqLen(uint8_t c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
 }
+
+struct Utf8Char {
+    uint8_t bytes[4] = {0, 0, 0, 0};
+    uint8_t len      = 0;
+    uint32_t cp      = 0xFFFD;
+    bool    newline  = false;
+};
+
+// 严格 UTF-8 有状态解码；非法字节按单字节 U+FFFD 消费，保证游标严格单调
+Utf8Char decodeAt(const uint8_t* p, size_t avail, bool& trailingCR) {
+    Utf8Char c;
+    if (avail == 0) return c;
+    uint8_t b0 = p[0];
+    if (b0 == '\r') {
+        if (avail >= 2 && p[1] == '\n') {
+            c.bytes[0] = '\r'; c.bytes[1] = '\n'; c.len = 2; c.cp = '\n'; c.newline = true;
+            trailingCR = false;
+        } else {
+            c.bytes[0] = '\r'; c.len = 1; c.cp = '\n'; c.newline = true;
+            trailingCR = true;   // \r 落在 buffer 末尾时，下一段开头的 \n 需要跳过
+        }
+        return c;
+    }
+    if (b0 == '\n') {
+        if (trailingCR) { trailingCR = false; }
+        c.bytes[0] = '\n'; c.len = 1; c.cp = '\n'; c.newline = true;
+        return c;
+    }
+    trailingCR = false;
+
+    int clen = utf8SeqLen(b0);
+    if ((size_t)clen > avail) {
+        c.bytes[0] = b0; c.len = 1; c.cp = 0xFFFD;
+        return c;
+    }
+    uint32_t cp = 0;
+    bool valid = true;
+    if (clen == 1) {
+        cp = b0;
+    } else {
+        for (int i = 1; i < clen; i++) {
+            if ((p[i] & 0xC0) != 0x80) { valid = false; break; }
+        }
+        if (valid) {
+            if (clen == 2)      cp = ((uint32_t)(b0 & 0x1F) << 6) | (p[1] & 0x3F);
+            else if (clen == 3) cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            else                cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                                     ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            if ((clen == 2 && cp < 0x80) || (clen == 3 && cp < 0x800) || (clen == 4 && cp < 0x10000) ||
+                cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) valid = false;
+        }
+    }
+    if (!valid) {
+        c.bytes[0] = b0; c.len = 1; c.cp = 0xFFFD;
+    } else {
+        memcpy(c.bytes, p, clen); c.len = (uint8_t)clen; c.cp = cp;
+    }
+    return c;
+}
+
+// 512B 有界读缓冲；peek 保证 UTF-8 字符完整，tell() 精确对应源文件未消费字节偏移
+class Utf8Stream {
+public:
+    Utf8Stream(File& f, uint32_t limit, uint32_t start)
+        : f_(f), limit_(limit), bufStart_(start) {}
+
+    bool peek(Utf8Char& out) {
+        if (cached_) { out = cachedChar_; return true; }
+        if (tell() >= limit_) return false;
+        ensure(4);
+        size_t avail = bufLen_ - bufPos_;
+        if (avail == 0) return false;
+        cachedChar_ = decodeAt(buf_ + bufPos_, avail, trailingCR_);
+        cached_     = true;
+        out         = cachedChar_;
+        return true;
+    }
+
+    void consume() {
+        if (!cached_) return;
+        bufPos_ += cachedChar_.len;
+        cached_ = false;
+    }
+
+    uint32_t tell() const { return bufStart_ + (uint32_t)bufPos_; }
+
+private:
+    void ensure(size_t need) {
+        if (bufLen_ - bufPos_ >= need) return;
+        if (bufPos_ > 0) {
+            memmove(buf_, buf_ + bufPos_, bufLen_ - bufPos_);
+            bufLen_ -= bufPos_;
+            bufStart_ += bufPos_;
+            bufPos_ = 0;
+        }
+        uint32_t remaining = limit_ - (bufStart_ + bufLen_);
+        size_t want = sizeof(buf_) - bufLen_;
+        if (want > remaining) want = (size_t)remaining;
+        if (want > 0) {
+            if (f_.position() != bufStart_ + bufLen_) f_.seek(bufStart_ + bufLen_);
+            size_t got = f_.read(buf_ + bufLen_, want);
+            bufLen_ += got;
+        }
+    }
+
+    File&    f_;
+    uint32_t limit_;
+    uint32_t bufStart_;
+    size_t   bufPos_ = 0, bufLen_ = 0;
+    uint8_t  buf_[IO_BUF_SIZE];
+    bool     cached_ = false;
+    Utf8Char cachedChar_;
+    bool     trailingCR_ = false;
+};
+
+inline void appendBytes(char* buf, int& len, const uint8_t* bytes, int n) {
+    memcpy(buf + len, bytes, n);
+    len += n;
+    buf[len] = 0;
+}
+
+// 解析缓冲末尾最后一个完整 UTF-8 字符（返回字节长度，0 表示无字符）
+inline int lastCharLen(const char* buf, int len, int minStart, uint32_t* cpOut) {
+    if (len <= minStart) return 0;
+    int s = len - 1;
+    while (s > minStart && ((uint8_t)buf[s] & 0xC0) == 0x80) s--;
+    int clen = len - s;
+    if (clen < 1 || clen > 4) return 0;
+    const uint8_t* p = (const uint8_t*)buf + s;
+    uint32_t cp = 0;
+    if (clen == 1)      cp = p[0];
+    else if (clen == 2) cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+    else if (clen == 3) cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    else                cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                             ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    if (cpOut) *cpOut = cp;
+    return clen;
+}
+
+inline uint32_t readByteAt(File& f, uint32_t pos, bool& ok) {
+    if (f.position() != pos) { ok = f.seek(pos); if (!ok) return 0; }
+    int v = f.read();
+    ok = (v >= 0);
+    return ok ? (uint32_t)v : 0;
+}
+
+// 将任意位置向上对齐到 UTF-8 字符边界（仅用于损坏的进度偏移，最多回退 3 字节）
+uint32_t alignToCharBoundary(File& f, uint32_t lower, uint32_t pos) {
+    if (pos <= lower) return lower;
+    for (int i = 0; i < 3 && pos > lower; i++) {
+        bool ok = false;
+        uint32_t b = readByteAt(f, pos - 1, ok);
+        if (!ok || (b & 0xC0) != 0x80) break;
+        pos--;
+    }
+    return pos;
+}
+
+// 判断 startOffset 是否为一个自然段落起点（章首或紧跟物理换行之后）
+bool isPhysicalLineStart(File& f, uint32_t chapterStart, uint32_t startOffset) {
+    if (startOffset <= chapterStart) return true;
+    bool ok = false;
+    uint32_t prev = readByteAt(f, startOffset - 1, ok);
+    return ok && (prev == '\n' || prev == '\r');
+}
+
+// 从 [from, to) 中寻找第一个物理行首（'\n' 之后），用于确定反向重排的起点
+uint32_t nextPhysicalLineStart(File& f, uint32_t from, uint32_t to, uint32_t chapterStart) {
+    if (from <= chapterStart) return chapterStart;
+    constexpr uint32_t STEP = 256;
+    uint8_t buf[STEP];
+    uint32_t pos = from;
+    while (pos < to) {
+        uint32_t hi = pos + STEP < to ? pos + STEP : to;
+        if (f.position() != pos) { if (!f.seek(pos)) return to; }
+        size_t n = f.read(buf, hi - pos);
+        if (n == 0) return to;
+        for (size_t i = 0; i < n; i++) {
+            if (buf[i] == '\n') return pos + (uint32_t)i + 1;
+        }
+        pos += (uint32_t)n;
+    }
+    return to;
+}
+
+} // namespace
 
 // ========== 辅助函数 ==========
 
@@ -47,518 +229,260 @@ String Reader::getBookBaseName(const String& fullPath) {
     name.replace("/", "_");
     name.replace("\\", "_");
     name.replace(":", "_");
-    // 按 UTF-8 字符边界安全截断到 64 字节
-    if (name.length() > 64) {
-        name = utf8SafeSubstring(name, 64);
-        BKLOG("getBookBaseName: truncate -> len=%d", name.length());
-    }
+    if (name.length() > 64) name = utf8SafeSubstring(name, 64);
     BKLOG("getBookBaseName: out='%s' len=%d", name.c_str(), name.length());
     return name;
 }
 
-// UTF-8 安全按字节截断：取 src 前 maxBytes 字节，若末尾落在多字节字符中间则回退
 String Reader::utf8SafeSubstring(const String& src, int maxBytes) {
     int len = src.length();
     if (len <= maxBytes) return src;
     int cut = maxBytes;
-    // 若 name[cut] 是续字节(10xxxxxx)，说明 cut 落在多字节字符中间，往前回退
-    while (cut > 0 && ((uint8_t)src[cut] & 0xC0) == 0x80) {
-        cut--;
-    }
+    while (cut > 0 && ((uint8_t)src[cut] & 0xC0) == 0x80) cut--;
     return src.substring(0, cut);
 }
 
-// ========== 行首/行尾禁则字符检测 ==========
+// ========== 禁则与组合字符 ==========
+
+bool Reader::isCombiningChar(uint32_t code) {
+    return (code >= 0x0300 && code <= 0x036F) ||
+           (code >= 0x1AB0 && code <= 0x1AFF) ||
+           (code >= 0x1DC0 && code <= 0x1DFF) ||
+           (code >= 0x20D0 && code <= 0x20FF) ||
+           (code >= 0xFE20 && code <= 0xFE2F);
+}
 
 bool Reader::isLineStartProhibited(uint32_t code) {
-    // 中文句读点（不能出现在行首）
-    if (code == 0x3001 || code == 0x3002) return true;  // 、 。
-    if (code >= 0xFF01 && code <= 0xFF0F) {  // ！＂＃＄％＆＇（）＊＋，－．／
-        if (code == 0xFF01 ||  // ！
-            code == 0xFF09 ||  // ）
-            code == 0xFF0C ||  // ，
-            code == 0xFF0E) return true;  // ．
+    if (code == 0x3001 || code == 0x3002) return true;               // 、 。
+    if (code >= 0xFF01 && code <= 0xFF0F) {
+        if (code == 0xFF01 || code == 0xFF09 || code == 0xFF0C ||
+            code == 0xFF0D || code == 0xFF0E) return true;            // ！ ） ， － ．
     }
-    if (code >= 0xFF1A && code <= 0xFF1F) {  // ：；＜＝＞？  (FF1A-FF1B used below)
-        if (code == 0xFF1A ||  // ：
-            code == 0xFF1B ||  // ；
-            code == 0xFF1F) return true;  // ？
+    if (code >= 0xFF1A && code <= 0xFF1F) {
+        if (code == 0xFF1A || code == 0xFF1B || code == 0xFF1F) return true;
     }
-    if (code == 0xFF3D || code == 0xFF5D) return true;  // ］ ｝
-    // 中文右引号/右括号
-    if (code == 0x300D || code == 0x300F) return true;  // 」 』
-    if (code == 0x3011 || code == 0x300B) return true;  // 】 》
-    if (code == 0x3009 || code == 0x3015) return true;  // 〉 〕
-    if (code == 0xFF09) return true;  // ）fullwidth
-    // 省略号/破折号后半
-    if (code == 0x2026 || code == 0x2025) return true;  // … ‥
-    if (code == 0x201D || code == 0x2019) return true;  // " '
-    if (code == 0x2032 || code == 0x2033) return true;  // ′ ″
-    // 中文间隔号/连接号不出现在行首
-    if (code == 0x30FB) return true;   // ・
-    if (code == 0xFF0D) return true;   // －
+    if (code == 0xFF3D || code == 0xFF5D) return true;
+    if (code == 0x300D || code == 0x300F || code == 0x3011 || code == 0x300B ||
+        code == 0x3009 || code == 0x3015) return true;
+    if (code == 0x2026 || code == 0x2025) return true;
+    if (code == 0x201D || code == 0x2019 || code == 0x2032 || code == 0x2033) return true;
+    if (code == 0x30FB) return true;
     return false;
 }
 
 bool Reader::isLineEndProhibited(uint32_t code) {
-    // 中文左引号/左括号（不能出现在行尾）
-    if (code == 0x300C || code == 0x300E) return true;  // 「 『
-    if (code == 0x3010 || code == 0x300A) return true;  // 【 《
-    if (code == 0x3008 || code == 0x3014) return true;  // 〈 〔
-    if (code == 0xFF08) return true;   // （ fullwidth
-    if (code == 0xFF3B || code == 0xFF5B) return true;  // ［ ｛
-    if (code == 0x201C || code == 0x2018) return true;  // " '
+    if (code == 0x300C || code == 0x300E || code == 0x3010 || code == 0x300A ||
+        code == 0x3008 || code == 0x3014) return true;
+    if (code == 0xFF08 || code == 0xFF3B || code == 0xFF5B) return true;
+    if (code == 0x201C || code == 0x2018) return true;
     return false;
-}
-
-// ========== 从行尾拉回一个 CJK 字符 ==========
-// 从 outText 的 [lineStartPos, end) 范围内移除最后一个字符
-// pulledBytes: 输出被拉回字符的 UTF-8 字节（调用方提供至少 5 字节 buffer）
-// pulledByteLen: 输出字节长度
-// 返回该字符的像素宽度，0 表示无法拉回
-uint16_t Reader::pullBackLastChar(String& outText, int lineStartPos,
-                                   char* pulledBytes, int& pulledByteLen) {
-    pulledByteLen = 0;
-    int len = outText.length();
-    if (len <= lineStartPos) return 0;
-
-    // 从末尾反向解析 UTF-8：找最后一个字符的起始字节
-    int charStart = len - 1;
-    while (charStart > lineStartPos && ((uint8_t)outText[charStart] & 0xC0) == 0x80) {
-        charStart--;
-    }
-
-    int charLen = len - charStart;
-    if (charLen < 1 || charLen > 4) return 0;
-
-    // 解码最后一个字符的码点
-    uint32_t code = 0;
-    const uint8_t* b = (const uint8_t*)outText.c_str() + charStart;
-    if (charLen == 1) {
-        code = b[0];
-    } else if (charLen == 2) {
-        code = ((b[0] & 0x1F) << 6) | (b[1] & 0x3F);
-    } else if (charLen == 3) {
-        code = ((b[0] & 0x0F) << 12) | ((b[1] & 0x3F) << 6) | (b[2] & 0x3F);
-    } else {
-        code = ((b[0] & 0x07) << 18) | ((b[1] & 0x3F) << 12) | ((b[2] & 0x3F) << 6) | (b[3] & 0x3F);
-    }
-
-    // ASCII 不拉回
-    if (charLen == 1 && code < 0x80) return 0;
-
-    // 组合附加符号不拉回：下一行行首无基字可附加，会渲染为孤立符号
-    if (isCombiningChar(code)) return 0;
-
-    // 行尾禁则字符不拉回
-    if (isLineEndProhibited(code)) return 0;
-
-    uint16_t cw = getCharWidth(code);
-
-    // 拷贝字符字节
-    memcpy(pulledBytes, outText.c_str() + charStart, charLen);
-    pulledBytes[charLen] = 0;
-    pulledByteLen = charLen;
-
-    // 从 outText 中移除该字符
-    outText = outText.substring(0, charStart);
-
-    return cw;
-}
-
-// ========== 计算单行两端对齐的 letter_space ==========
-uint8_t Reader::calcLetterSpace(int linePixelWidth, int lineCharCount,
-                                 int maxWidth, bool isParagraphEnd) const {
-    if (isParagraphEnd) return 0;
-    if (lineCharCount <= 1) return 0;
-    if (linePixelWidth < (int)(maxWidth * JUSTIFY_MIN_RATIO)) return 0;
-
-    int remaining = maxWidth - linePixelWidth;
-    if (remaining <= 0) return 0;
-
-    int gaps = lineCharCount - 1;
-    // maxLineWidth 为屏幕可用宽度（200px 屏约 176px），remaining < maxLineWidth < 255
-    return (uint8_t)(remaining / gaps);
 }
 
 // ========== 构造/析构 ==========
 
 Reader::Reader()
-    : font(nullptr), maxLineWidth(0), maxPageHeight(0),
+    : font(nullptr), maxLineWidth(0), maxPageHeight(0), pageLines(0), fontLineHeight(0),
       fileSize(0), currentOffset(0) {
 }
 
 Reader::~Reader() { close(); }
 
-// ========== LVGL 字符宽度查询（与显示层 lv_txt_get_size 同源：adv_w） ==========
-
-uint16_t Reader::getCharWidth(uint32_t code) const {
+uint16_t Reader::getCharWidth(uint32_t charCode) const {
     lv_font_glyph_dsc_t dsc;
-    return lv_font_get_glyph_dsc(font, &dsc, code, 0) ? dsc.adv_w : 0;
+    return (font && lv_font_get_glyph_dsc(font, &dsc, charCode, 0)) ? dsc.adv_w : 0;
 }
 
-// 缩进字符串（2 个 U+3000 全角空格）的实际像素宽度
 int Reader::getIndentWidth() const {
-    return getCharWidth(0x3000) * 2;
+    return (int)lv_txt_get_width("\xE3\x80\x80\xE3\x80\x80", 6, font, 0, LV_TEXT_FLAG_NONE);
 }
 
-// ========== 排版一页（含避头尾 + 两端对齐计算） ==========
+// ========== 实测两端对齐 / 标点挤压：二分搜索 LVGL 真实行宽，保证绝不溢出 ==========
+int16_t Reader::calcMeasuredLetterSpace(const String& line, int maxWidth) const {
+    int n = line.length();
+    if (n == 0 || maxWidth <= 0) return 0;
+    // 挤压上限由真实字体空格宽度派生（最多压缩空格宽度的一半）
+    int16_t squeezeMax = (int16_t)(getCharWidth(0x20) / 2);
+    if (squeezeMax < 1) squeezeMax = 1;
+    // 上界限制在 maxWidth 内：避免 LVGL int16 行宽在超大 letter_space 下溢出回绕
+    int hi = (maxWidth < 255) ? maxWidth : 255;
+    int lo = -squeezeMax, best = -squeezeMax - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        int w = lv_txt_get_width(line.c_str(), n, font, (lv_coord_t)mid, LV_TEXT_FLAG_NONE);
+        if (w <= maxWidth) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    // 仅在必须挤压时才返回负值（常规行无需挤压）
+    if (best < 0 && lv_txt_get_width(line.c_str(), n, font, 0, LV_TEXT_FLAG_NONE) <= maxWidth) return 0;
+    return (int16_t)(best < -squeezeMax ? 0 : best);
+}
 
-Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWithIndent,
-                                              uint32_t chapterEndOff) {
+// ========== 实测行切分引擎（正向翻页与反向锚定共用同一套行边界） ==========
+
+Reader::PageLayoutResult Reader::layoutLines(uint32_t startOffset,
+                                              uint32_t chapterStartOff,
+                                              uint32_t endOff,
+                                              int maxLines,
+                                              bool collectStarts,
+                                              bool needLetterSpace) {
     PageLayoutResult result;
-    result.text = "";
     result.nextOffset = startOffset;
-    result.lineCount = 0;
-    result.nextPageIndent = false;
-    memset(result.lineLetterSpace, 0, sizeof(result.lineLetterSpace));
+    if (!file || !font || maxLines < 1 || maxLineWidth < 1) return result;
 
-    if (!file || startOffset >= fileSize) return result;
-
+    uint32_t limit = fileSize;
+    if (endOff > 0 && endOff < limit) limit = endOff;
+    if (chapterStartOff > limit) chapterStartOff = limit;
+    startOffset = alignToCharBoundary(file, chapterStartOff, startOffset);
+    if (startOffset >= limit) { result.nextOffset = startOffset; return result; }
     if (!file.seek(startOffset)) return result;
 
-    // 排版限宽与显示层 labelW 同源（I2 字宽单一真源）
-    const int maxWidth = maxLineWidth;
+    Utf8Stream st(file, limit, startOffset);
 
-    // 全角空格缩进（U+3000 × 2，UTF-8 编码），宽度运行时从字体测量
-    static const char INDENT_STR[] = "\xE3\x80\x80\xE3\x80\x80";
-    const int INDENT_CHARS = 2;
+    // 页首段落状态完全由源文件位置推导，不依赖调用历史 → 页边界确定性
+    enum ParaSt { IN_PARA, AT_BLANK };
+    ParaSt paraState = isPhysicalLineStart(file, chapterStartOff, startOffset) ? AT_BLANK : IN_PARA;
+
+    const int maxWidth = maxLineWidth;
+    static const char INDENT_STR[] = "\xE3\x80\x80\xE3\x80\x80";  // 两个全角空格
+    const int INDENT_LEN = 6;
     const int INDENT_WIDTH = getIndentWidth();
 
-    String outText;
-    // 估算每行平均字符数：基于字体行高估算平均字符宽度（ASCII 约为行高/4，CJK 约为行高/2）
-    // 用 ASCII 密度估算（最坏情况字节数），+128 字节余量
-    int estCharWidth = (fontLineHeight > 0) ? (fontLineHeight / 4 + 1) : 7;
-    int estimatedChars = (maxLineWidth / estCharWidth + 1) * pageLines + 128;
-    outText.reserve(estimatedChars);
+    if (needLetterSpace) result.lineLetterSpace.assign(maxLines, 0);
 
-    // ---- 段落状态机 ----
-    enum ParaSt { IN_PARA, AT_BLANK };
-    ParaSt paraState = startWithIndent ? AT_BLANK : IN_PARA;
-    // AT_BLANK: 已注入段间空行，等待下一段内容（需要先注入缩进再开始排字）
+    char lineBuf[LINE_BUF_CAP];
+    int  lineLen = 0;
+    int  lineWidth0 = 0;
+    int  lineIdx = 0;
+    uint32_t lineStartOff = startOffset;
+    uint32_t nextLineStart = startOffset;
 
-    // ---- 逐行状态 ----
-    int  lineIdx        = 0;
-    int  linePixelWidth = 0;
-    int  lineCharCount  = 0;
-    int  lineStartPos   = 0;
-    bool lastWasCR      = false;
+    auto emit = [&](bool paragraphEnd) -> bool {
+        if (lineIdx >= maxLines) return false;
+        if (needLetterSpace) {
+            result.lineLetterSpace[lineIdx] = paragraphEnd ? 0 : calcMeasuredLetterSpace(String(lineBuf, lineLen), maxWidth);
+        }
+        if (collectStarts) result.lineStartOffsets.push_back(lineStartOff);
+        lineIdx++;
+        result.text += lineBuf;
+        result.text += '\n';
+        lineStartOff = nextLineStart;
+        lineLen = 0; lineWidth0 = 0;
+        lineBuf[0] = 0;
+        return lineIdx < maxLines;
+    };
 
-    uint32_t pos = startOffset;
-    uint8_t  buf[512];
-    bool pageFull = false;
+    while (lineIdx < maxLines) {
+        Utf8Char c;
+        if (!st.peek(c)) break;
 
-    while (!pageFull && pos < fileSize) {
-        // 章节边界：到达下一章起始位置则停止，当前页剩余区域留白
-        if (chapterEndOff > 0 && pos >= chapterEndOff) break;
+        // ---- 源换行：结束当前行并注入一个视觉段间空行（折叠连续换行） ----
+        if (c.newline) {
+            st.consume();
+            nextLineStart = st.tell();
+            if (paraState == AT_BLANK) continue;
+            if (!emit(true)) goto LINES_DONE;
+            if (!emit(true)) goto LINES_DONE;  // 段间空行（letter_space = 0）
+            paraState = AT_BLANK;
+            continue;
+        }
 
-        if (file.position() != pos) file.seek(pos);
-        size_t bytesRead = file.read(buf, sizeof(buf));
-        if (bytesRead == 0) break;
-        const uint8_t *p = buf;
-        const uint8_t *end = buf + bytesRead;
-        uint32_t localPos = pos;
-
-        while (p < end && !pageFull) {
-            // 内层也检查章节边界（buffer 可能跨章节）
-            if (chapterEndOff > 0 && localPos >= chapterEndOff) {
-                pageFull = true; pos = localPos; break;
+        // ---- 新段落：跳过源缩进，注入统一段首缩进 ----
+        if (paraState == AT_BLANK) {
+            Utf8Char skip;
+            while (st.peek(skip)) {
+                if (skip.cp == ' ' || skip.cp == '\t' || skip.cp == 0x3000) st.consume();
+                else break;
             }
-            if (outText.length() >= MAX_OUT_TEXT_LEN) {
-                pageFull = true;
-                pos = localPos;
-                break;
-            }
+            if (!st.peek(c)) break;
+            if (c.newline) continue;
+            memcpy(lineBuf, INDENT_STR, INDENT_LEN);
+            lineLen = INDENT_LEN;
+            lineBuf[lineLen] = 0;
+            lineWidth0 = INDENT_WIDTH;
+            paraState = IN_PARA;
+        }
 
-            // ---- 处理源文件换行（含段间空行注入 + 连续 \n 折叠） ----
-            bool isSrcNewline = false;
-            if (*p == '\r') {
-                p++; localPos++;
-                if (p < end && *p == '\n') {
-                    p++; localPos++;
-                    lastWasCR = false;  // \r\n 已完整消费，无需跳过下一个 \n
-                } else {
-                    lastWasCR = true;   // \r 单独出现（可能在 buffer 末尾），下一轮消费配对的 \n
-                }
-                isSrcNewline = true;
-            } else if (*p == '\n') {
-                if (lastWasCR) {
-                    lastWasCR = false;
-                    p++; localPos++;
+        // ---- 用真实 LVGL 文本测量判定当前字符是否溢出本行 ----
+        {
+            char cand[LINE_BUF_CAP];
+            memcpy(cand, lineBuf, lineLen);
+            memcpy(cand + lineLen, c.bytes, c.len);
+            int candLen = lineLen + c.len;
+            cand[candLen] = 0;
+            int candW = lv_txt_get_width(cand, candLen, font, 0, LV_TEXT_FLAG_NONE);
+
+            if (candW <= maxWidth || lineLen == 0) {
+                // 单字符超宽（极小屏或异常字体）时独占一行，避免死循环
+                if (candLen >= LINE_BUF_CAP - 4) {
+                    if (!emit(true)) goto LINES_DONE;
                     continue;
                 }
-                p++; localPos++;
-                isSrcNewline = true;
-            }
-
-            if (isSrcNewline) {
-                // AT_BLANK 状态：完全跳过此换行（折叠连续 \n，不产生任何输出）
-                if (paraState == AT_BLANK) {
-                    continue;
-                }
-
-                // IN_PARA 状态：完成当前行 + 注入段间空行
-                // 必须用 maxWidth（与布局限宽一致），否则两端对齐后
-                // 实际渲染宽度可能超过 label 宽度，导致 LVGL CLIP 截断内容
-                result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                    linePixelWidth, lineCharCount, maxWidth, true);
-                lineIdx++;
-                outText += '\n';
-                if (lineIdx >= pageLines) {
-                    pageFull = true;
-                    pos = localPos;
-                    result.nextPageIndent = true;
-                    break;
-                }
-
-                // 注入段间空行
-                result.lineLetterSpace[lineIdx] = 0;
-                lineIdx++;
-                outText += '\n';
-                if (lineIdx >= pageLines) {
-                    pageFull = true;
-                    pos = localPos;
-                    result.nextPageIndent = true;
-                    break;
-                }
-                paraState = AT_BLANK;
-
-                linePixelWidth = 0;
-                lineCharCount = 0;
-                lineStartPos = outText.length();
+                memcpy(lineBuf, cand, candLen + 1);
+                lineLen = candLen;
+                lineWidth0 = candW;
+                st.consume();
                 continue;
             }
 
-            lastWasCR = false;
-
-            // ---- 新段落首行：先流式跳过源文件已有缩进，再注入统一缩进 ----
-            if (paraState == AT_BLANK) {
-                bool needReread = false;
-                while (p < end) {
-                    if (*p == ' ' || *p == '\t') {
-                        p++; localPos++;
-                    } else if ((uint8_t)*p == 0xE3) {
-                        // U+3000 跨 buffer 边界：不消费，保持 AT_BLANK 并从本字节重读
-                        if (p + 2 >= end) { needReread = true; break; }
-                        if ((uint8_t)p[1] == 0x80 && (uint8_t)p[2] == 0x80) {
-                            p += 3; localPos += 3;
-                            continue;
-                        }
-                        break;
-                    } else {
-                        break;
-                    }
+            // ---- 溢出：标点挤压或确定性换行（行切分与页边界完全解耦） ----
+            uint32_t lastCp = 0;
+            int lastLen = lastCharLen(lineBuf, lineLen, 0, &lastCp);
+            bool kinsoku = isLineStartProhibited(c.cp) ||
+                           (lastLen > 0 && isLineEndProhibited(lastCp));
+            bool squeezed = false;
+            if (kinsoku) {
+                // 商业阅读器「标点挤压」：用真实测量寻找可容纳该标点的最小负字距
+                int16_t squeezeMax = (int16_t)(getCharWidth(0x20) / 2);
+                if (squeezeMax < 1) squeezeMax = 1;
+                int lo = -squeezeMax, hi = 0, best = -squeezeMax - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) / 2;
+                    int w = lv_txt_get_width(cand, candLen, font, (lv_coord_t)mid, LV_TEXT_FLAG_NONE);
+                    if (w <= maxWidth) { best = mid; lo = mid + 1; }
+                    else hi = mid - 1;
                 }
-                if (needReread || p >= end) {
-                    pos = localPos;
-                    break;
-                }
-
-                outText += INDENT_STR;
-                linePixelWidth = INDENT_WIDTH;
-                lineCharCount  = INDENT_CHARS;
-                lineStartPos   = outText.length();
-                paraState = IN_PARA;
+                if (best >= -squeezeMax) squeezed = true;
             }
-
-            // ---- UTF-8 解码 ----
-            int clen = 1;
-            if ((*p & 0x80) != 0) {
-                if ((*p & 0xE0) == 0xC0) clen = 2;
-                else if ((*p & 0xF0) == 0xE0) clen = 3;
-                else if ((*p & 0xF8) == 0xF0) clen = 4;
-                // 注：0x80-0xBF（孤立的续字节）或 0xF8+（保留前缀）clen 保持 1，
-                // 后续会用 U+FFFD 替换显示，避免宽度计算错误
-            }
-            if (p + clen > end) {
-                pos = localPos;
-                break;
-            }
-
-            uint32_t charCode = 0;
-            if (clen == 1) {
-                // ASCII 或非法字节：用 U+FFFD 替换，避免把孤立的 0xE3 等
-                // 当作 1 字符的 ASCII 渲染（实际是无效 UTF-8 lead）
-                charCode = (*p < 0x80) ? *p : 0xFFFD;
-            }
-            else if (clen == 2) charCode = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
-            else if (clen == 3) charCode = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-            else charCode = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-
-            uint16_t cw = getCharWidth(charCode);
-
-            // ---- 零宽字符处理 ----
-            // 组合附加符号附加到前一字形渲染（仅当当前行已有字符）；
-            // 其他零宽字符（ZWJ/ZWNJ/BOM/零宽空格）及行首组合字符跳过
-            if (cw == 0) {
-                if (isCombiningChar(charCode) && lineCharCount > 0) {
-                    for (int i = 0; i < clen; i++) outText += (char)p[i];
-                }
-                p += clen;
-                localPos += clen;
+            if (squeezed) {
+                memcpy(lineBuf, cand, candLen + 1);
+                lineLen = candLen;
+                lineWidth0 = candW;
+                st.consume();
                 continue;
             }
 
-            // ---- 换行判定（含避头尾 pull-back） ----
-            // 用 maxWidth 保证极端小屏幕下也不会除零或死循环
-            if (linePixelWidth + cw > maxWidth && linePixelWidth > 0) {
-
-                if (isLineStartProhibited(charCode)) {
-                    // 若已是末行，跳过拉回；否则被拉回的字符会因 pageFull 而丢失
-                    if (lineIdx + 1 >= pageLines) {
-                        result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, maxWidth, false);
-                        lineIdx++;
-                        outText += '\n';
-                        pageFull = true;
-                        pos = localPos;
-                        break;
-                    }
-
-                    // 暂存当前溢出字符的 UTF-8 字节
-                    char curCharBytes[5];
-                    memcpy(curCharBytes, p, clen);
-                    curCharBytes[clen] = 0;
-
-                    // 尝试从上一行拉回一个字符
-                    char pulledBytes[5];
-                    int  pulledLen = 0;
-                    uint16_t pulledW = pullBackLastChar(outText, lineStartPos, pulledBytes, pulledLen);
-
-                    if (pulledW > 0 && pulledLen > 0) {
-                        // 拉回成功：当前行缩短了 pulledW
-                        linePixelWidth -= pulledW;
-                        lineCharCount--;
-
-                        // 结算缩短后的行
-                        result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, maxWidth, false);
-                        lineIdx++;
-                        outText += '\n';
-
-                        if (lineIdx >= pageLines) {
-                            pageFull = true;
-                            pos = localPos;
-                            break;
-                        }
-
-                        // 新行：拉回字符 + 禁则字符
-                        outText += pulledBytes;
-                        for (int i = 0; i < clen; i++) outText += (char)curCharBytes[i];
-                        linePixelWidth = pulledW + cw;
-                        lineCharCount = 2;
-                        lineStartPos = outText.length() - pulledLen - clen;
-                    } else {
-                        // 无法拉回，正常换行（禁则字符在行首，可接受的降级）
-                        result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                            linePixelWidth, lineCharCount, maxWidth, false);
-                        lineIdx++;
-                        outText += '\n';
-
-                        if (lineIdx >= pageLines) {
-                            pageFull = true;
-                            pos = localPos;
-                            break;
-                        }
-
-                        for (int i = 0; i < clen; i++) outText += (char)curCharBytes[i];
-                        linePixelWidth = cw;
-                        lineCharCount = 1;
-                        lineStartPos = outText.length() - clen;
-                    }
-                    p += clen;
-                    localPos += clen;
-                    continue;
-                }
-
-                // ---- 正常换行（非禁则字符） ----
-                result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                    linePixelWidth, lineCharCount, maxWidth, false);
-                lineIdx++;
-                outText += '\n';
-                linePixelWidth = 0;
-                lineCharCount = 0;
-                lineStartPos = outText.length();
-
-                if (lineIdx >= pageLines) {
-                    pageFull = true;
-                    pos = localPos;
-                    break;
-                }
-            }
-
-            // ---- 追加字符到当前行 ----
-            for (int i = 0; i < clen; i++) outText += (char)p[i];
-            linePixelWidth += cw;
-            lineCharCount++;
-            p += clen;
-            localPos += clen;
+            // 正常换行：结算本行，c 消费并作为下一行首字符；不拉回、不丢字节
+            nextLineStart = st.tell();
+            if (!emit(false)) goto LINES_DONE;
+            memcpy(lineBuf, c.bytes, c.len);
+            lineLen = c.len;
+            lineBuf[lineLen] = 0;
+            lineWidth0 = lv_txt_get_width(lineBuf, lineLen, font, 0, LV_TEXT_FLAG_NONE);
+            st.consume();
         }
-        pos = localPos;
     }
 
-    // ---- 处理最后一行 ----
-    if (linePixelWidth > 0 || (outText.length() > 0 && outText[outText.length() - 1] == '\n')) {
-        if (linePixelWidth > 0 && lineIdx < pageLines) {
-            // 末行：与布局限宽保持一致（maxWidth），
-            // 避免两端对齐后超出 label 宽度导致 CLIP 截断
-            // lineIdx < pageLines 保护：pageFull break 路径中行已结算但 linePixelWidth
-            // 未清零，此处避免重复结算 + lineLetterSpace[pageLines] 越界写入
-            result.lineLetterSpace[lineIdx] = calcLetterSpace(
-                linePixelWidth, lineCharCount, maxWidth, true);
-            lineIdx++;
-        }
-    } else if (lineIdx == 0 && outText.length() > 0 && outText[outText.length() - 1] != '\n') {
-        // 极短内容也被视为一行
-        result.lineLetterSpace[0] = 0;
-        lineIdx = 1;
+    // ---- 文件/章节末尾：Flush 最后一行 ----
+    if (lineIdx < maxLines && lineLen > 0) {
+        nextLineStart = st.tell();
+        emit(true);
     }
 
-    // 如果完全无内容，至少返回空行
-    if (outText.isEmpty()) {
-        result.text = "";
-        result.nextOffset = pos;
-        result.lineCount = 0;
-        return result;
-    }
-
-    result.text = outText;
-    result.nextOffset = pos;
-    result.lineCount = (uint8_t)((lineIdx > pageLines) ? pageLines : lineIdx);
-    // 若页面在段间空行后结束，下一页需要缩进
-    if (paraState == AT_BLANK) result.nextPageIndent = true;
-    // 多余行清零 letterSpace
-    for (int i = result.lineCount; i < MAX_PAGE_LINES; i++) {
-        result.lineLetterSpace[i] = 0;
-    }
-
+LINES_DONE:
+    result.nextOffset = st.tell();
+    if (collectStarts) result.lineStartOffsets.push_back(result.nextOffset);
+    result.lineCount = (uint8_t)(lineIdx > 255 ? 255 : lineIdx);
+    if (needLetterSpace) result.lineLetterSpace.resize(result.lineCount);
     return result;
 }
 
-// ============================================================================
-// 单页缓存与预取（严格 O(1)，与文件大小/章长无关）
-// ============================================================================
-namespace {
-    constexpr uint32_t BACK_PROBE_WINDOW = 12288;  // > MAX_OUT_TEXT_LEN(8192)，保证有界前探
-
-    // 将 probe 向上对齐到行首（'\n' 之后），且不低于 lower
-    uint32_t alignToLineStart(File& f, uint32_t probe, uint32_t lower) {
-        if (probe <= lower) return lower;
-        uint8_t tmp[512];
-        uint32_t hi = probe;
-        while (hi > lower) {
-            uint32_t start = (hi - lower > sizeof(tmp)) ? (hi - sizeof(tmp)) : lower;
-            if (!f.seek(start)) return lower;
-            size_t n = f.read(tmp, hi - start);
-            if (n == 0) return lower;
-            for (size_t i = n; i > 0; i--) {
-                if (tmp[i - 1] == '\n') return start + (uint32_t)i;
-            }
-            hi = start;
-        }
-        return lower;
-    }
+Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset,
+                                              uint32_t chapterStartOff,
+                                              uint32_t chapterEndOff) {
+    return layoutLines(startOffset, chapterStartOff, chapterEndOff, pageLines, false, true);
 }
+
+// ========== 章节边界查询 ==========
 
 uint32_t Reader::chapterStartOf(uint32_t chapterIdx) const {
     uint32_t cnt = chapterMgr.getCount();
@@ -573,7 +497,6 @@ uint32_t Reader::chapterEndOf(uint32_t chapterIdx) const {
     return fileSize;
 }
 
-// 索引热挂载后同步章节编号空间（虚拟分段 → 真实章节）
 void Reader::syncIndex() {
     chapterMgr.getIndexStatus();
     uint32_t ep = chapterMgr.getIndexEpoch();
@@ -581,29 +504,30 @@ void Reader::syncIndex() {
     lastIndexEpoch = ep;
     if (chapterMgr.getCount() > 0) {
         currentChapter = chapterMgr.getCurrentIndex(currentOffset);
+        currentOffset = chapterStartOf(currentChapter) <= currentOffset ? currentOffset : chapterStartOf(currentChapter);
     }
     prevBatch.clear();
     hasNextCache = false;
 }
 
-bool Reader::preparePage(uint32_t chapterIdx, uint32_t startOffset, bool indent,
+bool Reader::preparePage(uint32_t chapterIdx, uint32_t startOffset,
                          uint32_t endOffset, CachedPage& out) {
     out = CachedPage();
     if (startOffset >= fileSize) return false;
+    uint32_t cStart = chapterStartOf(chapterIdx);
     if (endOffset > 0 && startOffset >= endOffset) {
         out.startOffset = startOffset;
         out.endOffset = startOffset;
         out.chapterIndex = chapterIdx;
         return true;
     }
-    PageLayoutResult r = layoutPage(startOffset, indent, endOffset);
+    PageLayoutResult r = layoutPage(startOffset, cStart, endOffset);
     out.text = std::move(r.text);
     out.startOffset = startOffset;
     out.endOffset = r.nextOffset;
     out.chapterIndex = chapterIdx;
     out.lineCount = r.lineCount;
-    out.nextPageIndent = r.nextPageIndent;
-    memcpy(out.lineLetterSpace, r.lineLetterSpace, sizeof(out.lineLetterSpace));
+    out.lineLetterSpace = std::move(r.lineLetterSpace);
     return r.nextOffset > startOffset;
 }
 
@@ -617,21 +541,19 @@ void Reader::prefetchForward() {
         uint32_t nc = currentChapter + 1;
         uint32_t start = chapterStartOf(nc);
         if (start >= fileSize) return;
-        if (preparePage(nc, start, true, chapterEndOf(nc), nextPageCache)) hasNextCache = true;
+        if (preparePage(nc, start, chapterEndOf(nc), nextPageCache)) hasNextCache = true;
     } else {
-        if (preparePage(currentChapter, nextOff, curPage.nextPageIndent,
-                        cEnd, nextPageCache)) hasNextCache = true;
+        if (preparePage(currentChapter, nextOff, cEnd, nextPageCache)) hasNextCache = true;
     }
 }
 
-bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset, bool indent) {
+bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset) {
     uint32_t cnt = chapterMgr.getCount();
     if (cnt == 0 || chapterIdx >= cnt) return false;
     uint32_t cStart = chapterStartOf(chapterIdx);
     uint32_t cEnd = chapterEndOf(chapterIdx);
     if (offset < cStart || offset >= fileSize) offset = cStart;
     if (offset >= cEnd) {
-        // 零长度章节：空占位页，下一页直接跨到下一章
         curPage = CachedPage();
         curPage.startOffset = cStart;
         curPage.endOffset = cEnd;
@@ -644,7 +566,7 @@ bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset, bool indent
         return true;
     }
     CachedPage page;
-    if (!preparePage(chapterIdx, offset, indent, cEnd, page)) return false;
+    if (!preparePage(chapterIdx, offset, cEnd, page)) return false;
     curPage = std::move(page);
     currentChapter = chapterIdx;
     currentOffset = curPage.startOffset;
@@ -654,36 +576,55 @@ bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset, bool indent
     return true;
 }
 
-// 有界反向探测：从当前页起点往前最多 BACK_PROBE_WINDOW 字节对齐到行首，
-// 正向重排至当前页起点，把沿途所有页压入 prevBatch（最多数页，读取量恒定）。
+// ========== 有界反向锚定：严格按全局行网格重建上一页序列 ==========
+// 行切分是物理行局部确定性的：从任意物理行首出发得到的行序列与从章首出发的
+// 全局行序列逐行一致。因此目标页起点 T（全局行号 k*N）的前一页起点必为
+// 全局行号 (k-1)*N 的行首。反向在 2 页字节上界内取一个物理行首 L0，调用
+// 同一个 layoutLines(collectStarts=true) 枚举行首，按 N 行步长定位并用
+// preparePage() 逐页校验 endOffset，保证 prev → next 完全回到同一页边界与文本。
 bool Reader::fillPrevBatch() {
     prevBatch.clear();
-    uint32_t cStart = chapterStartOf(currentChapter);
-    uint32_t target = curPage.startOffset;
     uint32_t chIdx = currentChapter;
-    uint32_t endLimit = target;
-    uint32_t startLimit = cStart;
-    if (target <= cStart) {
-        if (currentChapter == 0) return false;
-        chIdx = currentChapter - 1;
-        endLimit = cStart;
+    uint32_t endLimit = curPage.startOffset;
+    uint32_t startLimit = chapterStartOf(chIdx);
+    if (endLimit <= startLimit) {
+        if (chIdx == 0) return false;
+        chIdx--;
+        endLimit = startLimit;
         startLimit = chapterStartOf(chIdx);
     }
-    uint32_t probe = (endLimit > BACK_PROBE_WINDOW) ? (endLimit - BACK_PROBE_WINDOW) : startLimit;
-    if (probe < startLimit) probe = startLimit;
-    probe = alignToLineStart(file, probe, startLimit);
-    if (probe >= endLimit) return false;
+    if (endLimit <= startLimit) return false;
 
-    uint32_t pos = probe;
-    while (pos < endLimit) {
+    // 严格字节上界：每行最多 (maxLineWidth+1)*4 字节（字形最窄 1px，UTF-8 最多 4B）
+    uint32_t pageByteBound = (uint32_t)pageLines * (uint32_t)(maxLineWidth + 1) * 4u;
+    uint32_t window = pageByteBound * 2u;
+    if (window < 4096) window = 4096;
+    uint32_t winStart = (endLimit > window) ? (endLimit - window) : startLimit;
+    if (winStart < startLimit) winStart = startLimit;
+    winStart = alignToCharBoundary(file, startLimit, winStart);
+    uint32_t L0 = nextPhysicalLineStart(file, winStart, endLimit, startLimit);
+    if (L0 >= endLimit) return false;
+
+    PageLayoutResult lines = layoutLines(L0, startLimit, endLimit, 1000000, true, false);
+    if (lines.lineStartOffsets.size() < 2) return false;
+    if (lines.lineStartOffsets.back() != endLimit) return false;
+
+    int idxT = (int)lines.lineStartOffsets.size() - 1;
+    uint32_t chEnd = chapterEndOf(chIdx);
+    std::vector<CachedPage, PSRAMAllocator<CachedPage>> seq;
+    for (int k = 1; ; k++) {
+        int idxStart = idxT - k * pageLines;
+        if (idxStart < 0) break;
+        uint32_t start = lines.lineStartOffsets[idxStart];
+        uint32_t expectedEnd = lines.lineStartOffsets[idxStart + pageLines];
         CachedPage tmp;
-        if (!preparePage(chIdx, pos, pos == startLimit, endLimit, tmp)) break;
-        if (tmp.endOffset <= pos) break;
-        if (tmp.endOffset <= target) prevBatch.push_back(std::move(tmp));
-        if (tmp.endOffset >= target) break;
-        pos = tmp.endOffset;
+        if (!preparePage(chIdx, start, chEnd, tmp)) break;
+        if (tmp.endOffset != expectedEnd) break;
+        seq.insert(seq.begin(), std::move(tmp));
     }
-    return !prevBatch.empty();
+    if (seq.empty()) return false;
+    prevBatch = std::move(seq);
+    return true;
 }
 
 // ========== 打开/关闭（O(1)） ==========
@@ -701,30 +642,29 @@ bool Reader::open(const String &path, const lv_font_t *f,
     if (fontLineHeight < 1) fontLineHeight = 1;
     pageLines = maxPageHeight / fontLineHeight;
     if (pageLines < 1) pageLines = 1;
-    if (pageLines > MAX_PAGE_LINES) pageLines = MAX_PAGE_LINES;
-    BKLOG("open: START '%s' pageLines=%d fontLH=%d", path.c_str(), pageLines, fontLineHeight);
+    BKLOG("open: START '%s' pageLines=%d fontLH=%d width=%d", path.c_str(), pageLines, fontLineHeight, maxLineWidth);
 
     file = SD_MMC.open(path.c_str(), FILE_READ);
-    if (!file) { BKLOG("open: SD open FAILED"); return false; }
+    if (!file) { BKLOG("open: SD open FAILED"); font = nullptr; return false; }
     fileSize = file.size();
     filePath = path;
     BKLOG("open: fileSize=%lu", fileSize);
 
     if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
     chapterMgr.bind(&file, filePath, fileSize);
-    chapterMgr.attachOrStartIndex();   // O(1) 指纹 + 挂载索引或启动后台 + 虚拟分段
+    chapterMgr.attachOrStartIndex();
     if (progressCb) progressCb(1, 1);
 
     uint32_t savedOffset = loadProgress();
     if (savedOffset >= fileSize) savedOffset = 0;
     uint32_t ch = chapterMgr.getCurrentIndex(savedOffset);
-    uint32_t chStart = chapterStartOf(ch);
-    if (!loadPageAtChapter(ch, savedOffset, savedOffset == chStart)) {
+    if (!loadPageAtChapter(ch, savedOffset)) {
         BKLOG("open: loadPageAtChapter FAILED");
         chapterMgr.unbind();
         file.close();
         filePath = "";
         fileSize = 0;
+        font = nullptr;
         return false;
     }
     currentPageInChapter = 0;
@@ -754,7 +694,7 @@ void Reader::close() {
     font = nullptr;
 }
 
-// ========== 翻页（单页窗口 + 有界前探） ==========
+// ========== 翻页 ==========
 
 bool Reader::nextPage() {
     if (!file) return false;
@@ -769,14 +709,13 @@ bool Reader::nextPage() {
         if (nextOff >= chapterEndOf(currentChapter)) {
             uint32_t nextCh = currentChapter + 1;
             if (nextCh >= chapterMgr.getCount()) return false;
-            if (!loadPageAtChapter(nextCh, chapterStartOf(nextCh), true)) return false;
+            if (!loadPageAtChapter(nextCh, chapterStartOf(nextCh))) return false;
             currentPageInChapter = 0;
             maybeAutoSave();
             return true;
         }
         CachedPage page;
-        if (!preparePage(currentChapter, nextOff, curPage.nextPageIndent,
-                         chapterEndOf(currentChapter), page)) return false;
+        if (!preparePage(currentChapter, nextOff, chapterEndOf(currentChapter), page)) return false;
         if (prevBatch.size() >= 16) prevBatch.erase(prevBatch.begin());
         prevBatch.push_back(std::move(curPage));
         curPage = std::move(page);
@@ -804,14 +743,13 @@ bool Reader::prevPage() {
     return true;
 }
 
-// ========== 跳转（O(1) 定长索引 + 单页排版） ==========
+// ========== 跳转 ==========
 
 bool Reader::jumpToOffset(uint32_t byteOffset) {
     if (!file || byteOffset >= fileSize) return false;
     syncIndex();
     uint32_t ch = chapterMgr.getCurrentIndex(byteOffset);
-    uint32_t chStart = chapterStartOf(ch);
-    if (!loadPageAtChapter(ch, byteOffset, byteOffset == chStart)) return false;
+    if (!loadPageAtChapter(ch, byteOffset)) return false;
     currentPageInChapter = 0;
     maybeAutoSave();
     return true;
@@ -821,7 +759,7 @@ bool Reader::jumpToChapter(uint32_t chapterIndex) {
     if (!file) return false;
     syncIndex();
     if (chapterIndex >= chapterMgr.getCount()) return false;
-    if (!loadPageAtChapter(chapterIndex, chapterStartOf(chapterIndex), true)) return false;
+    if (!loadPageAtChapter(chapterIndex, chapterStartOf(chapterIndex))) return false;
     currentPageInChapter = 0;
     maybeAutoSave();
     return true;
@@ -834,13 +772,8 @@ void Reader::saveProgress() {
     uint32_t off = currentOffset;
     File f = SD_MMC.open(offsetPath(), FILE_WRITE);
     if (f) {
-        if (f.write((uint8_t*)&off, 4) == 4) {
-            f.flush();
-            f.close();
-        } else {
-            f.close();
-            SD_MMC.remove(offsetPath());
-        }
+        if (f.write((uint8_t*)&off, 4) == 4) { f.flush(); f.close(); }
+        else { f.close(); SD_MMC.remove(offsetPath()); }
     }
 }
 
