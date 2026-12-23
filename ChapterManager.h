@@ -4,239 +4,84 @@
 #include <Arduino.h>
 #include <FS.h>
 #include <SD_MMC.h>
-#include <vector>
-#include <functional>
-#include <esp_heap_caps.h>
 
-// ========== 自定义 PSRAM 分配器（强制从 SPI PSRAM 分配） ==========
-template <typename T>
-struct ChPSRAMAllocator {
-    using value_type = T;
+// ============================================================================
+// ChapterManager v3 —— O(1) 定长章节索引 + 后台增量构建
+// ----------------------------------------------------------------------------
+// 设计要点（见 /workspace/Epaper-1.54_性能重构/00_架构设计.md）：
+//   1. chapters.idx 采用 64B 头 + 80B 定长条目，getInfo(i) = 一次 seek + read = O(1)
+//   2. 内容指纹 = fileSize ^ CRC32(首4KB) ^ CRC32(末4KB)，O(1) 校验换书
+//   3. 索引未就绪时按 32KB 虚拟分段导航（纯计算、零 I/O），主链路始终 O(1)
+//   4. 后台独立任务、独立 File 句柄、分片让出 CPU、原子提交，绝不碰 LVGL
+// ============================================================================
 
-    ChPSRAMAllocator() = default;
-    template <typename U>
-    constexpr ChPSRAMAllocator(const ChPSRAMAllocator<U>&) noexcept {}
-
-    T* allocate(std::size_t n) {
-        if (n > static_cast<std::size_t>(-1) / sizeof(T))
-            return nullptr;
-        void* p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM);
-        if (!p) return nullptr;
-        return static_cast<T*>(p);
-    }
-
-    void deallocate(T* p, std::size_t) noexcept {
-        heap_caps_free(p);
-    }
-};
-
-template <typename T, typename U>
-bool operator==(const ChPSRAMAllocator<T>&, const ChPSRAMAllocator<U>&) { return true; }
-template <typename T, typename U>
-bool operator!=(const ChPSRAMAllocator<T>&, const ChPSRAMAllocator<U>&) { return false; }
-
-// ========== ChapterManager 类 ==========
-// 职责：独立的章节缓存构建、识别、查询、PSRAM 管理
-// 不依赖 Reader 内部状态，通过文件句柄和路径工作
 class ChapterManager {
 public:
+    struct ChapterInfo {
+        uint32_t offset;   // 章节标题在 txt 中的字节偏移
+        String   title;    // 章节标题
+    };
+
+    struct IndexStatus {
+        bool     running = false;  // 后台构建任务运行中
+        bool     ready   = false;  // 真实章节索引可用
+        uint32_t done    = 0;      // 已扫描字节
+        uint32_t total   = 0;      // 文件总字节
+    };
+
+    static constexpr uint32_t CACHE_VERSION      = 3;
+    static constexpr uint32_t SEGMENT_SIZE       = 32 * 1024;
+    static constexpr uint32_t INDEX_HEADER_SIZE  = 64;
+    static constexpr uint32_t RECORD_SIZE        = 80;
+    static constexpr uint32_t MAX_TITLE_LEN      = 63;
+    static constexpr uint32_t MAX_CHAPTER_COUNT  = 20000;   // 1.6MB 索引上限
+    static constexpr uint32_t STATE_COMPLETE     = 1;
+    static constexpr uint32_t MAGIC              = 0x58494843;  // "CHIX"
+
     ChapterManager();
     ~ChapterManager();
 
-    // ========== 结构体定义 ==========
-
-    // 章节信息（对外接口）
-    struct ChapterInfo {
-        uint32_t offset;    // 文件偏移
-        String   title;     // 章节标题
-    };
-
-    // 章节条目（紧凑存储，用于 PSRAM 缓存）
-    struct ChapterEntry {
-        uint32_t pageIndex; // 对应 .cidx 中的页面索引（用于秒跳转）
-        uint32_t offset;    // 文件偏移
-        uint16_t titleLen;  // 标题字节长度（UTF-8）
-        char     title[64]; // 标题文本缓存（PSRAM 加载时填充，最大63字符+null）
-    };
-
-    // 章节层级类型
-    enum class ChapterLevel : uint8_t {
-        UNKNOWN = 0,
-        VOLUME,       // 卷
-        PART,         // 部
-        CHAPTER,      // 章
-        SECTION,      // 节
-        EPISODE,      // 回
-        ACT,          // 话
-        COLLECTION,   // 集
-        PIECE,        // 篇
-        SPECIAL,      // 序章/楔子/尾声等特殊章节
-        SUBCHAPTER,   // 子章节（如 1.1、一、等）
-        BOOK,         // 书（如 第X书）
-        STORY,        // 故事
-        MOVEMENT,     // 幕
-        SCENE,        // 场
-        CHAPTER_RAW,  // 纯数字/英文章节（如 Chapter 1、CH001）
-        SIDE_STORY,   // 番外/外传/特别篇
-        APPENDIX,     // 附录
-        PROLOGUE,     // 序言/引子
-        EPILOGUE,     // 尾声/后记
-        INTERLUDE,    // 间章/插曲
-        PREVIEW,      // 预告
-        DIVIDER       // 分割线/分隔符
-    };
-
-    // ========== 生命周期管理 ==========
-
-    // 绑定到书籍文件（传入文件句柄和路径，用于后续操作）
-    void bind(File* fileHandle, const String& filePath, uint32_t fileSize);
-
-    // 解绑（释放 PSRAM，重置状态）
+    // 绑定书籍（fileHandle 仅用于 O(1) 指纹采样， reads 不共用后台任务句柄）
+    void bind(File* fileHandle, const String& path, uint32_t size);
     void unbind();
+    bool isBound() const { return file_ != nullptr; }
 
-    // 检查是否已绑定
-    bool isBound() const { return bound; }
+    // 校验并挂载 O(1) 索引；无有效索引时进入虚拟分段模式并启动后台构建
+    void attachOrStartIndex();
 
-    // ========== 缓存构建 ==========
+    // 取消后台构建（换书/关闭时调用，等待任务安全退出）
+    static void cancelBackgroundIndex();
 
-    // 预扫描前 512KB，检测主模式（返回 PatternGroup 位掩码）
-    uint8_t detectPrimaryPattern(std::function<void(int done, int total)> progressCb = nullptr);
+    // 供 UI 主循环低频轮询（零 LVGL 调用）；后台完成时自动热挂载真实索引
+    IndexStatus getIndexStatus();
+    uint32_t getIndexEpoch() const { return indexEpoch; }
 
-    // 扫描并构建章节缓存（流式解析，固定 PSRAM 缓冲区）
-    // 需要外部传入已打开的文件句柄
-    // phase=0: 第一遍扫描（找章节偏移），phase=1: 第二遍处理（读标题+写缓存）
-    bool buildCache(std::function<void(int done, int total, int phase)> progressCb = nullptr);
+    // O(1) 查询
+    uint32_t    getCount() const;
+    ChapterInfo getInfo(uint32_t chapterIndex) const;
+    uint32_t    getInfoBatch(uint32_t startIndex, ChapterInfo* outInfos, uint32_t count) const;
+    uint32_t    getCurrentIndex(uint32_t byteOffset) const;  // O(log C)
+    uint32_t    getChapterOffset(uint32_t chapterIndex) const;
 
-    // 检查章节缓存文件是否存在
-    bool cacheExists() const;
-
-    // 获取章节缓存文件路径
-    String cachePath() const;
-
-    // ========== 查询接口 ==========
-
-    // 获取章节总数（优先 PSRAM，回退文件读取）
-    uint32_t getCount() const;
-
-    // 获取指定章节信息
-    ChapterInfo getInfo(uint32_t chapterIndex);
-
-    // 批量获取连续章节信息（比多次调 getInfo() 更快，减少文件 I/O）
-    // 返回实际获取到的数量（可能小于 count，如果索引越界）
-    uint32_t getInfoBatch(uint32_t startIndex, ChapterInfo* outInfos, uint32_t count);
-
-    // 获取当前所在章节索引（二分查找）
-    uint32_t getCurrentIndex(uint32_t currentOffset);
-
-    // ========== 跳转辅助 ==========
-
-    // 获取指定章节的文件偏移
-    uint32_t getChapterOffset(uint32_t chapterIndex);
-
-    // ========== PSRAM 管理 ==========
-
-    // 尝试从缓存文件加载章节条目到 PSRAM
-    bool loadToPSRAM();
-
-    // 释放 PSRAM 中的章节条目
-    void releasePSRAM();
-
-    // 检查 PSRAM 是否已加载
-    bool isPSRAMLoaded() const { return entriesLoaded; }
-
-    // ========== 静态工具 ==========
-
-    // 根据书籍路径推导章节缓存路径（不依赖实例状态）
+    // 路径工具
     static String deriveCachePath(const String& bookPath);
-
-    // 流式扫描时使用的固定缓冲区大小（128KB）
-    static constexpr size_t SCAN_BUF_SIZE = 128 * 1024;
-
-    // 章节标题最大长度
-    static constexpr uint8_t MAX_TITLE_LEN = 63;
-
-    // 缓存格式版本（用于兼容性检测）
-    static constexpr uint32_t CACHE_VERSION = 2;
-
-    // 每条缓存条目头部大小：pageIndex(4B) + offset(4B) + titleLen(2B) = 10B
-    static constexpr uint32_t ENTRY_HEADER_SIZE = 10;
+    static String indexFilePath(const String& bookPath);
 
 private:
-    // ========== 内部方法 ==========
+    File*    file_ = nullptr;          // 借用 Reader 的文件句柄（仅指纹采样）
+    String   filePath_;
+    uint32_t fileSize_ = 0;
+    uint32_t fingerprint_ = 0;
 
-    // 缓存版本标记文件路径
-    String cacheVersionPath() const;
+    mutable File indexFile_;           // 常驻只读索引句柄（O(1) 随机读）
+    uint32_t indexCount_ = 0;
+    bool     virtualMode_ = true;      // true = 虚拟 32KB 分段
 
-    // 写入当前缓存版本标记
-    void writeCacheVersion();
-
-    // 32KB 定长分段（无章节模式的统一实现）
-    uint32_t writeFixedSegments(File &chFile, uint32_t fileSize);
-
-    // ========== 状态 ==========
-
-    bool bound = false;
-    File* file = nullptr;       // 外部文件句柄（不拥有所有权）
-    String filePath;            // 书籍文件路径
-    uint32_t fileSize = 0;
-
-    // PSRAM 缓存
-    std::vector<ChapterEntry, ChPSRAMAllocator<ChapterEntry>> entries;
-    bool entriesLoaded = false;
-    uint32_t chapterCount = 0;
-    bool hasPrologue = false;   // 首章前有内容时，自动插入序章（索引0）
-
-    // getInfo() 位置缓存：记录上次读取的索引和文件位置
-    bool hasInfoCache = false;
-    uint32_t getInfoLastIndex = 0;
-    uint32_t getInfoLastPos = 0;
+    static uint32_t computeFingerprint(File& f, uint32_t fileSize);
+    bool   tryLoadIndex();
+    void   closeIndex();
+    uint32_t indexEpoch = 0;           // 索引挂载/切换代数，供 Reader 同步章节编号空间
+    void   startBackgroundBuild();
 };
-
-// ========== 章节识别引擎（独立静态函数） ==========
-
-namespace ChapterDetect {
-
-    // 章节层级标记字
-    struct LevelMarker {
-        const char* keyword;        // 标记字（如"章"）
-        ChapterManager::ChapterLevel level;  // 对应的层级
-        bool requirePrefix;         // 是否需要"第"前缀
-        uint8_t minLen;             // 最小有效行长度
-        uint8_t maxLen;             // 最大有效行长度（0=不限制）
-    };
-
-    // 特殊章节标记（无"第"前缀）
-    struct SpecialMarker {
-        const char* keyword;        // 标记字（如"序章"）
-        ChapterManager::ChapterLevel level;  // 对应的层级
-        uint8_t minLen;             // 最小有效行长度
-        uint8_t maxLen;             // 最大有效行长度（0=不限制）
-    };
-
-    // ---- 模式分组（位掩码） ----
-    enum PatternGroup : uint8_t {
-        PG_NONE         = 0,
-        PG_DI_CHAPTER   = 1 << 0,   // G1: 第X章/回/节/话/集/篇/幕/场
-        PG_DI_VOLUME    = 1 << 1,   // G2: 第X卷/部/书
-        PG_SPECIAL      = 1 << 2,   // G3: 序章/番外/尾声等
-        PG_ENGLISH      = 1 << 3,   // G4: Chapter 1 / 【第1章】
-        PG_NUMERIC      = 1 << 4,   // G5: 纯数字/罗马数字/纯"第X"
-        PG_DIVIDER      = 1 << 5,   // G6: 分隔线
-        PG_ALL          = 0x3F,
-    };
-
-    // 判断一行文本是否为章节标题行（按主模式过滤）
-    bool isChapterLineFiltered(const String& line, uint8_t allowedGroups);
-
-    // 检查是否可能是误识别
-    bool isLikelyFalsePositive(const String& line);
-
-    // 检查是否包含合法的章节数字（中文数字/阿拉伯数字）
-    bool hasValidChapterNumber(const String& line);
-
-    // 清理章节标题
-    String cleanChapterTitle(const String& line);
-
-} // namespace ChapterDetect
 
 #endif // CHAPTER_MANAGER_H

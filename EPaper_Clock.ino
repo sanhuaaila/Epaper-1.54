@@ -203,9 +203,6 @@ static void ensureAudioInit() {
     audioInitialized = true;
 }
 
-// 加载过渡覆盖层（跨 processKeyEvents → loop 传递，防止闪烁）
-lv_obj_t *g_loadingTip = NULL;
-
 // 非阻塞 toast 覆盖层（替代 vTaskDelay 阻塞方式）
 lv_obj_t *g_toastOverlay = NULL;
 unsigned long g_toastStartTime = 0;
@@ -551,6 +548,26 @@ void setup() {
 void loop() {
     processKeyEvents();
 
+    // 后台章节索引完成 → 自动刷新目录页（后台任务零 LVGL 调用，仅主循环低频轮询）
+    static unsigned long lastIdxPoll = 0;
+    static bool idxWasReady = false;
+    if (elapsed(lastIdxPoll) >= 300) {
+        lastIdxPoll = millis();
+        bool ready = reader.isOpen() && reader.chapterMgr.getIndexStatus().ready;
+        if (ready && !idxWasReady) {
+            totalChapterCount = reader.chapterMgr.getCount();
+            if (currentState == STATE_CHAPTER_GROUP) {
+                createChapterGroupPage();
+                lv_refr_now(NULL);
+            } else if (currentState == STATE_CHAPTER_SELECT) {
+                createChapterSelectPage();
+                lv_refr_now(NULL);
+            }
+            Serial.printf("[CHIDX] index ready, chapters=%lu\n", totalChapterCount);
+        }
+        idxWasReady = ready;
+    }
+
     // 闹钟触发检测（每秒检查一次，不受锁屏/时间同步影响）
     static unsigned long lastAlarmCheck = 0;
     if (elapsed(lastAlarmCheck) >= 1000) {
@@ -602,8 +619,8 @@ void loop() {
         delay(1);
     }
     
-    // STATE_CHAPTER_CACHING 已移除 — chapters.idx 由 reader.open() 内部 buildCache 处理
-    // 章节缓存在 reader.open() 内部构建，三章文本缓存在 open() 中初始化
+    // 章节索引由 ChapterManager 后台任务增量构建（独立 File 句柄、原子提交）
+    // reader.open() 仅做 O(1) 指纹校验 + 单页排版，索引未就绪时使用虚拟 32KB 分段
 
     if (currentState == STATE_DELETE_SUCCESS) {
         // 首次进入时在顶层显示提示
@@ -1163,69 +1180,11 @@ static void handlePwrLongPress() {
             Serial.printf("[BOOK] path='%s' len=%d\n", bookPath.c_str(), bookPath.length());
             Serial.printf("[BOOK] SD.exists(path)=%d\n", SD_MMC.exists(bookPath));
             Serial.printf("[BOOK] freeHeap=%u freePsram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
-            lv_obj_del(g_loadingTip); g_loadingTip = NULL;
-            bool needBuild = !SD_MMC.exists(ChapterManager::deriveCachePath(bookPath));
-            Serial.printf("[BOOK] needBuild=%d\n", needBuild);
-            bool opened;
-            if (needBuild) {
-                g_loadingTip = lv_obj_create(lv_layer_top());
-                lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
-                lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
-                lv_obj_set_style_pad_all(g_loadingTip, 5, 0);
-                lv_obj_t *title = lv_label_create(g_loadingTip);
-                lv_obj_set_style_text_font(title, &APP_FONT, 0);
-                lv_obj_set_style_text_color(title, lv_color_black(), 0);
-                lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-                lv_label_set_text_fmt(title, "正在打开...\n%s", bookName.c_str());
-                lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 15);
-                lv_obj_t *desc = lv_label_create(g_loadingTip);
-                lv_obj_set_style_text_font(desc, &APP_FONT, 0);
-                lv_obj_set_style_text_color(desc, lv_color_black(), 0);
-                lv_label_set_text(desc, "首次打开，正在扫描章节");
-                lv_obj_align(desc, LV_ALIGN_TOP_MID, 0, 70);
-                lv_obj_t *pctLabel = lv_label_create(g_loadingTip);
-                lv_obj_set_style_text_font(pctLabel, &APP_FONT, 0);
-                lv_obj_set_style_text_color(pctLabel, lv_color_black(), 0);
-                lv_label_set_text(pctLabel, "0%");
-                lv_obj_align(pctLabel, LV_ALIGN_TOP_MID, 0, 110);
-                lv_obj_t *barLabel = lv_label_create(g_loadingTip);
-                lv_obj_set_style_text_font(barLabel, &APP_FONT, 0);
-                lv_obj_set_style_text_color(barLabel, lv_color_black(), 0);
-                lv_label_set_text(barLabel, "[          ]");
-                lv_obj_align(barLabel, LV_ALIGN_TOP_MID, 0, 140);
-                lv_refr_now(NULL);
-                lvgl_port_force_full_refresh();
-                setPowerMode(true);
-                opened = reader.open(bookPath, &APP_FONT,
-                                SCREEN_WIDTH, SCREEN_HEIGHT,
-                                LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN,
-                                [pctLabel, barLabel](int done, int total) {
-                                    int percent = (total > 0) ? (int)((int64_t)done * 100 / total) : 0;
-                                    lv_label_set_text_fmt(pctLabel, "%d%%", percent);
-                                    const int barLen = 10;
-                                    int filled = (percent * barLen) / 100;
-                                    String barStr = "[";
-                                    for (int i = 0; i < barLen; i++) barStr += (i < filled) ? '#' : ' ';
-                                    barStr += "]";
-                                    lv_label_set_text(barLabel, barStr.c_str());
-                                    lv_refr_now(NULL);
-                                });
-            } else {
-                g_loadingTip = lv_obj_create(lv_layer_top());
-                lv_obj_set_size(g_loadingTip, SCREEN_WIDTH, SCREEN_HEIGHT);
-                lv_obj_set_style_bg_color(g_loadingTip, lv_color_white(), 0);
-                lv_obj_t *lbl = lv_label_create(g_loadingTip);
-                lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
-                lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
-                lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-                lv_label_set_text_fmt(lbl, "正在打开...\n%s", bookName.c_str());
-                lv_obj_center(lbl);
-                lv_refr_now(NULL);
-                setPowerMode(true);
-                opened = reader.open(bookPath, &APP_FONT,
-                                SCREEN_WIDTH, SCREEN_HEIGHT,
-                                LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN);
-            }
+            // O(1) 打开：指纹校验 + 单页排版；章节索引由后台任务增量构建，不阻塞主链路
+            setPowerMode(true);
+            bool opened = reader.open(bookPath, &APP_FONT,
+                            SCREEN_WIDTH, SCREEN_HEIGHT,
+                            LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN);
             setPowerMode(false);
             Serial.printf("[BOOK] reader.open returned=%d\n", opened);
             Serial.printf("[BOOK] after open freeHeap=%u freePsram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
@@ -1239,14 +1198,11 @@ static void handlePwrLongPress() {
                 displayCurrentPage();
                 Serial.printf("[BOOK] switch to reader page...\n");
                 lv_scr_load(readerPage);
-                Serial.printf("[BOOK] cleanup loadingTip...\n");
-                lv_obj_del(g_loadingTip); g_loadingTip = NULL;
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
                 Serial.printf("[BOOK] open flow DONE\n");
             } else {
                 Serial.printf("[BOOK] open FAILED -> back to shelf\n");
-                lv_obj_del(g_loadingTip); g_loadingTip = NULL;
                 currentState = STATE_BOOKSHELF;
                 createBookshelfPage();
                 lv_scr_load(shelfPage);
@@ -1321,7 +1277,6 @@ static void handlePwrLongPress() {
         }
         break;
     case STATE_CHAPTER_GROUP:
-        if (!reader.chapterMgr.isPSRAMLoaded()) reader.chapterMgr.loadToPSRAM();
         currentState = STATE_CHAPTER_SELECT;
         createChapterSelectPage();
         lv_scr_load(chapterSelectPage);

@@ -535,571 +535,294 @@ Reader::PageLayoutResult Reader::layoutPage(uint32_t startOffset, bool startWith
     return result;
 }
 
-// ========== 三章内存缓存 ==========
+// ============================================================================
+// 单页缓存与预取（严格 O(1)，与文件大小/章长无关）
+// ============================================================================
+namespace {
+    constexpr uint32_t BACK_PROBE_WINDOW = 12288;  // > MAX_OUT_TEXT_LEN(8192)，保证有界前探
 
-void Reader::releaseChapterCache(int slot) {
-    if (slot < 0 || slot > 2) return;
-    chTextCache[slot].pages.clear();
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>>().swap(chTextCache[slot].pages);
-    chTextCache[slot].valid = false;
-    chTextCache[slot].chapterIndex = 0;
-}
-
-void Reader::releaseAllChapterCaches() {
-    for (int i = 0; i < 3; i++) releaseChapterCache(i);
-    preRenderBuf.pages.clear();
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>>().swap(preRenderBuf.pages);
-    preRenderBuf.valid = false;
-    cachedChapterCenter = -1;
-    currentPageInChapter = 0;
-}
-
-CachedPage Reader::makeEmptyPage(uint32_t startOffset) {
-    CachedPage page;
-    page.text = "";
-    page.startOffset = startOffset;
-    page.lineCount = 1;
-    memset(page.lineLetterSpace, 0, sizeof(page.lineLetterSpace));
-    return page;
-}
-
-void Reader::releasePreRenderBuf() {
-    preRenderBuf.pages.clear();
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>>().swap(preRenderBuf.pages);
-    preRenderBuf.valid = false;
-    preRenderBuf.chapterIndex = 0;
-}
-
-// 渲染单章到 dest：命中 SD 二级缓存则反序列化，否则逐页 layoutPage 并回写 SD 缓存
-int Reader::renderChapter(ChapterTextCache& dest, uint32_t chapterIndex, bool useSdCache) {
-    dest.pages.clear();
-    dest.chapterIndex = chapterIndex;
-    dest.valid = false;
-
-    uint32_t totalCh = chapterMgr.getCount();
-    if (chapterIndex >= totalCh) {
-        BKLOG("renderChapter: ch=%lu >= totalCh=%lu", chapterIndex, totalCh);
-        return 0;
-    }
-
-    ChapterManager::ChapterInfo info = chapterMgr.getInfo(chapterIndex);
-    uint32_t startOff = info.offset;
-    uint32_t endOff = (chapterIndex + 1 < totalCh)
-                          ? chapterMgr.getInfo(chapterIndex + 1).offset
-                          : fileSize;
-    BKLOG("renderChapter: ch=%lu off[%lu,%lu) title='%s'",
-          chapterIndex, startOff, endOff, info.title.c_str());
-
-    // 零长度章节（相邻标题无正文）：空占位页让翻页能跨过空章到达下一章
-    if (startOff >= endOff || startOff >= fileSize) {
-        dest.pages.push_back(makeEmptyPage(startOff));
-        dest.valid = true;
-        return dest.pages.size();
-    }
-
-    // ===== SD 卡二级缓存查找 =====
-    if (useSdCache && sdCacheReady) {
-        size_t dataLen = 0;
-        if (sdCache.findChapter(bookHash, chapterIndex, sdCacheBuf,
-                                ReaderCache::SLOT_SIZE, dataLen) &&
-            deserializeChapter(dest, sdCacheBuf, dataLen)) {
-            BKLOG("renderChapter: SD cache HIT ch=%lu len=%u pages=%u",
-                  chapterIndex, (unsigned)dataLen, (unsigned)dest.pages.size());
-            return dest.pages.size();
-        }
-    }
-
-    uint32_t currentPos = startOff;
-    bool needIndent = true;
-    while (currentPos < endOff) {
-        PageLayoutResult result = layoutPage(currentPos, needIndent, endOff);
-        needIndent = result.nextPageIndent;
-        // 文件读取/seek 失败时 layoutPage 不推进偏移，停止渲染（真实 I/O 错误边界）
-        if (result.nextOffset <= currentPos) break;
-
-        // 跳过纯空白页（只剩 \n），避免章间出现空白页
-        bool hasContent = false;
-        for (int i = 0; i < result.text.length(); i++) {
-            if (result.text[i] != '\n') { hasContent = true; break; }
-        }
-        if (hasContent) {
-            CachedPage page;
-            page.text = std::move(result.text);
-            page.startOffset = currentPos;
-            page.lineCount = result.lineCount;
-            memcpy(page.lineLetterSpace, result.lineLetterSpace, sizeof(page.lineLetterSpace));
-            dest.pages.push_back(std::move(page));
-        }
-
-        currentPos = result.nextOffset;
-        if (currentPos >= endOff) break;
-        vTaskDelay(0);
-    }
-
-    if (dest.pages.empty()) {
-        dest.pages.push_back(makeEmptyPage(startOff));
-    }
-    dest.valid = true;
-
-    // ---- 写入 SD 卡二级缓存（仅 layoutPage 渲染路径；命中路径已在上方 return） ----
-    if (useSdCache && sdCacheReady) {
-        size_t serLen = serializeChapter(dest, sdCacheBuf, ReaderCache::SLOT_SIZE);
-        if (serLen > 0 && serLen <= ReaderCache::MAX_DATA_LEN) {
-            if (!sdCache.storeChapter(bookHash, chapterIndex, sdCacheBuf, serLen)) {
-                BKLOG("renderChapter: SD storeChapter FAILED ch=%lu (non-critical)", chapterIndex);
-            } else {
-                RDLOG("renderChapter: SD stored ch=%u len=%u", chapterIndex, (unsigned)serLen);
+    // 将 probe 向上对齐到行首（'\n' 之后），且不低于 lower
+    uint32_t alignToLineStart(File& f, uint32_t probe, uint32_t lower) {
+        if (probe <= lower) return lower;
+        uint8_t tmp[512];
+        uint32_t hi = probe;
+        while (hi > lower) {
+            uint32_t start = (hi - lower > sizeof(tmp)) ? (hi - sizeof(tmp)) : lower;
+            if (!f.seek(start)) return lower;
+            size_t n = f.read(tmp, hi - start);
+            if (n == 0) return lower;
+            for (size_t i = n; i > 0; i--) {
+                if (tmp[i - 1] == '\n') return start + (uint32_t)i;
             }
+            hi = start;
         }
-    }
-
-    RDLOG("renderChapter: ch=%u pages=%u", chapterIndex, (unsigned)dest.pages.size());
-    return dest.pages.size();
-}
-
-int Reader::renderChapterToCache(int slot, uint32_t chapterIndex) {
-    if (slot < 0 || slot > 2) return 0;
-    releaseChapterCache(slot);
-    return renderChapter(chTextCache[slot], chapterIndex, true);
-}
-
-int Reader::renderToPreBuffer(uint32_t chapterIndex) {
-    releasePreRenderBuf();
-    preRenderBuf.chapterIndex = chapterIndex;
-    return renderChapter(preRenderBuf, chapterIndex, false);
-}
-
-void Reader::initChapterCache(uint32_t centerIdx) {
-    BKLOG("initChapterCache: centerIdx=%lu", centerIdx);
-    releaseAllChapterCaches();
-
-    uint32_t totalCh = chapterMgr.getCount();
-    BKLOG("initChapterCache: totalCh=%lu", totalCh);
-    if (totalCh == 0) {
-        chTextCache[1].chapterIndex = 0;
-        chTextCache[1].pages.clear();
-        chTextCache[1].pages.push_back(makeEmptyPage(0));
-        chTextCache[1].valid = true;
-        cachedChapterCenter = 0;
-        currentPageInChapter = 0;
-        BKLOG("initChapterCache: totalCh=0 -> empty page");
-        return;
-    }
-
-    if (centerIdx >= totalCh) centerIdx = totalCh - 1;
-
-    // 三章缓存：[0]=前, [1]=当前, [2]=后
-    int r1 = renderChapterToCache(1, centerIdx);
-    BKLOG("initChapterCache: render[1] ch=%lu -> %d pages=%u",
-          centerIdx, r1, chTextCache[1].pages.size());
-    cachedChapterCenter = centerIdx;
-
-    if (centerIdx > 0) {
-        int r0 = renderChapterToCache(0, centerIdx - 1);
-        BKLOG("initChapterCache: render[0] ch=%lu -> %d", centerIdx - 1, r0);
-    }
-    if (centerIdx + 1 < totalCh) {
-        int r2 = renderChapterToCache(2, centerIdx + 1);
-        BKLOG("initChapterCache: render[2] ch=%lu -> %d", centerIdx + 1, r2);
+        return lower;
     }
 }
 
-void Reader::shiftCacheForward() {
-    uint32_t totalCh = chapterMgr.getCount();
+uint32_t Reader::chapterStartOf(uint32_t chapterIdx) const {
+    uint32_t cnt = chapterMgr.getCount();
+    if (cnt == 0 || chapterIdx >= cnt) return 0;
+    return chapterMgr.getChapterOffset(chapterIdx);
+}
 
-    releaseChapterCache(0);
-    chTextCache[0] = std::move(chTextCache[1]);
-    chTextCache[1] = std::move(chTextCache[2]);
+uint32_t Reader::chapterEndOf(uint32_t chapterIdx) const {
+    uint32_t cnt = chapterMgr.getCount();
+    if (cnt == 0) return fileSize;
+    if (chapterIdx + 1 < cnt) return chapterMgr.getChapterOffset(chapterIdx + 1);
+    return fileSize;
+}
 
-    // 优先使用预渲染暂存区
-    if (preRenderBuf.valid && preRenderBuf.chapterIndex == (uint32_t)(cachedChapterCenter + 2)) {
-        chTextCache[2] = std::move(preRenderBuf);
-        releasePreRenderBuf();
+// 索引热挂载后同步章节编号空间（虚拟分段 → 真实章节）
+void Reader::syncIndex() {
+    chapterMgr.getIndexStatus();
+    uint32_t ep = chapterMgr.getIndexEpoch();
+    if (ep == lastIndexEpoch) return;
+    lastIndexEpoch = ep;
+    if (chapterMgr.getCount() > 0) {
+        currentChapter = chapterMgr.getCurrentIndex(currentOffset);
+    }
+    prevBatch.clear();
+    hasNextCache = false;
+}
+
+bool Reader::preparePage(uint32_t chapterIdx, uint32_t startOffset, bool indent,
+                         uint32_t endOffset, CachedPage& out) {
+    out = CachedPage();
+    if (startOffset >= fileSize) return false;
+    if (endOffset > 0 && startOffset >= endOffset) {
+        out.startOffset = startOffset;
+        out.endOffset = startOffset;
+        out.chapterIndex = chapterIdx;
+        return true;
+    }
+    PageLayoutResult r = layoutPage(startOffset, indent, endOffset);
+    out.text = std::move(r.text);
+    out.startOffset = startOffset;
+    out.endOffset = r.nextOffset;
+    out.chapterIndex = chapterIdx;
+    out.lineCount = r.lineCount;
+    out.nextPageIndent = r.nextPageIndent;
+    memcpy(out.lineLetterSpace, r.lineLetterSpace, sizeof(out.lineLetterSpace));
+    return r.nextOffset > startOffset;
+}
+
+void Reader::prefetchForward() {
+    hasNextCache = false;
+    uint32_t nextOff = curPage.endOffset;
+    uint32_t cnt = chapterMgr.getCount();
+    uint32_t cEnd = chapterEndOf(currentChapter);
+    if (nextOff >= cEnd) {
+        if (currentChapter + 1 >= cnt) return;
+        uint32_t nc = currentChapter + 1;
+        uint32_t start = chapterStartOf(nc);
+        if (start >= fileSize) return;
+        if (preparePage(nc, start, true, chapterEndOf(nc), nextPageCache)) hasNextCache = true;
     } else {
-        releaseChapterCache(2);
-        if ((uint32_t)(cachedChapterCenter + 1) < totalCh) {
-            renderChapterToCache(2, (uint32_t)(cachedChapterCenter + 1));
-        }
+        if (preparePage(currentChapter, nextOff, curPage.nextPageIndent,
+                        cEnd, nextPageCache)) hasNextCache = true;
     }
-
-    cachedChapterCenter++;
 }
 
-void Reader::shiftCacheBackward() {
-    releaseChapterCache(2);
-    chTextCache[2] = std::move(chTextCache[1]);
-    chTextCache[1] = std::move(chTextCache[0]);
-
-    // 优先使用预渲染暂存区
-    if (preRenderBuf.valid && preRenderBuf.chapterIndex == (uint32_t)(cachedChapterCenter - 2)) {
-        chTextCache[0] = std::move(preRenderBuf);
-        releasePreRenderBuf();
-    } else {
-        releaseChapterCache(0);
-        if (cachedChapterCenter > 0) {
-            renderChapterToCache(0, (uint32_t)(cachedChapterCenter - 1));
-        }
+bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset, bool indent) {
+    uint32_t cnt = chapterMgr.getCount();
+    if (cnt == 0 || chapterIdx >= cnt) return false;
+    uint32_t cStart = chapterStartOf(chapterIdx);
+    uint32_t cEnd = chapterEndOf(chapterIdx);
+    if (offset < cStart || offset >= fileSize) offset = cStart;
+    if (offset >= cEnd) {
+        // 零长度章节：空占位页，下一页直接跨到下一章
+        curPage = CachedPage();
+        curPage.startOffset = cStart;
+        curPage.endOffset = cEnd;
+        curPage.chapterIndex = chapterIdx;
+        currentChapter = chapterIdx;
+        currentOffset = cStart;
+        prevBatch.clear();
+        hasNextCache = false;
+        prefetchForward();
+        return true;
     }
-
-    cachedChapterCenter--;
+    CachedPage page;
+    if (!preparePage(chapterIdx, offset, indent, cEnd, page)) return false;
+    curPage = std::move(page);
+    currentChapter = chapterIdx;
+    currentOffset = curPage.startOffset;
+    prevBatch.clear();
+    hasNextCache = false;
+    prefetchForward();
+    return true;
 }
 
-int32_t Reader::findPageByOffset(int slot, uint32_t byteOffset) {
-    if (slot < 0 || slot > 2 || !chTextCache[slot].valid) return -1;
-
-    auto& pages = chTextCache[slot].pages;
-    int32_t best = -1;
-    for (size_t i = 0; i < pages.size(); i++) {
-        if (pages[i].startOffset <= byteOffset) {
-            best = (int32_t)i;
-        } else {
-            break;
-        }
+// 有界反向探测：从当前页起点往前最多 BACK_PROBE_WINDOW 字节对齐到行首，
+// 正向重排至当前页起点，把沿途所有页压入 prevBatch（最多数页，读取量恒定）。
+bool Reader::fillPrevBatch() {
+    prevBatch.clear();
+    uint32_t cStart = chapterStartOf(currentChapter);
+    uint32_t target = curPage.startOffset;
+    uint32_t chIdx = currentChapter;
+    uint32_t endLimit = target;
+    uint32_t startLimit = cStart;
+    if (target <= cStart) {
+        if (currentChapter == 0) return false;
+        chIdx = currentChapter - 1;
+        endLimit = cStart;
+        startLimit = chapterStartOf(chIdx);
     }
-    return best;
+    uint32_t probe = (endLimit > BACK_PROBE_WINDOW) ? (endLimit - BACK_PROBE_WINDOW) : startLimit;
+    if (probe < startLimit) probe = startLimit;
+    probe = alignToLineStart(file, probe, startLimit);
+    if (probe >= endLimit) return false;
+
+    uint32_t pos = probe;
+    while (pos < endLimit) {
+        CachedPage tmp;
+        if (!preparePage(chIdx, pos, pos == startLimit, endLimit, tmp)) break;
+        if (tmp.endOffset <= pos) break;
+        if (tmp.endOffset <= target) prevBatch.push_back(std::move(tmp));
+        if (tmp.endOffset >= target) break;
+        pos = tmp.endOffset;
+    }
+    return !prevBatch.empty();
 }
 
-// ========== 获取当前页缓存数据 ==========
-
-const CachedPage* Reader::getCurrentCachedPage() const {
-    if (cachedChapterCenter < 0) { BKLOG("getCurrentCachedPage: cachedChapterCenter<0 -> NULL"); return nullptr; }
-    int slot = 1;  // current chapter is always slot 1
-    if (!chTextCache[slot].valid) { BKLOG("getCurrentCachedPage: slot1 invalid -> NULL"); return nullptr; }
-    if (currentPageInChapter < 0 || (size_t)currentPageInChapter >= chTextCache[slot].pages.size()) {
-        BKLOG("getCurrentCachedPage: out-of-range pageInCh=%d pages=%u -> NULL",
-              currentPageInChapter, chTextCache[slot].pages.size());
-        return nullptr;
-    }
-    return &chTextCache[slot].pages[currentPageInChapter];
-}
-
-// ========== 打开/关闭 ==========
+// ========== 打开/关闭（O(1)） ==========
 
 bool Reader::open(const String &path, const lv_font_t *f,
                   int screenWidth, int screenHeight,
                   int leftMargin, int rightMargin, int topMargin, int bottomMargin,
                   std::function<void(int, int)> progressCb) {
-    BKLOG("open: START path='%s' len=%d", path.c_str(), path.length());
     close();
-
     font = f;
+    assert(f != nullptr);
     maxLineWidth = screenWidth - leftMargin - rightMargin;
     maxPageHeight = screenHeight - topMargin - bottomMargin;
-
-    // ---- 运行时测量字体行高 + 计算可容纳行数 ----
-    assert(f != nullptr);
     fontLineHeight = font->line_height;
-    // 除零保护：保证 maxPageHeight / fontLineHeight 不触发整数除零
     if (fontLineHeight < 1) fontLineHeight = 1;
     pageLines = maxPageHeight / fontLineHeight;
-    if (pageLines < 1)  pageLines = 1;
+    if (pageLines < 1) pageLines = 1;
     if (pageLines > MAX_PAGE_LINES) pageLines = MAX_PAGE_LINES;
-    RDLOG("open: fontLineHeight=%d pageLines=%d (maxPageHeight=%d)",
-          fontLineHeight, pageLines, maxPageHeight);
+    BKLOG("open: START '%s' pageLines=%d fontLH=%d", path.c_str(), pageLines, fontLineHeight);
 
-    BKLOG("open: SD_MMC.exists(path)=%d", SD_MMC.exists(path));
-    file = SD_MMC.open(path, FILE_READ);
+    file = SD_MMC.open(path.c_str(), FILE_READ);
     if (!file) { BKLOG("open: SD open FAILED"); return false; }
-    BKLOG("open: SD open OK");
-
     fileSize = file.size();
     filePath = path;
     BKLOG("open: fileSize=%lu", fileSize);
 
-    String cacheDir = cacheDirPath();
-    BKLOG("open: cacheDir='%s' exists=%d", cacheDir.c_str(), SD_MMC.exists(cacheDir));
-    if (!SD_MMC.exists(cacheDir)) {
-        bool mk = SD_MMC.mkdir(cacheDir);
-        BKLOG("open: mkdir=%d existsNow=%d", mk, SD_MMC.exists(cacheDir));
-    }
-
+    if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
     chapterMgr.bind(&file, filePath, fileSize);
-
-    bool twdtSubscribed = (esp_task_wdt_status(NULL) == ESP_OK);
-    if (twdtSubscribed) esp_task_wdt_delete(NULL);
-
-    bool cacheEx = chapterMgr.cacheExists();
-    BKLOG("open: cacheExists=%d", cacheEx);
-    if (!cacheEx) {
-        RDLOG("open: building chapter cache...");
-        if (progressCb) progressCb(0, 1);
-        bool ok = chapterMgr.buildCache([&](int done, int total, int phase) {
-            if (progressCb) progressCb(done, total);
-        });
-        BKLOG("open: buildCache=%d", ok);
-        if (!ok) {
-            RDLOG("open: chapter cache build FAILED");
-            chapterMgr.unbind();
-            file.close();
-            filePath = "";
-            fileSize = 0;
-            if (twdtSubscribed) esp_task_wdt_add(NULL);
-            return false;
-        }
-    }
-
-    bool lps = chapterMgr.loadToPSRAM();
-    BKLOG("open: loadToPSRAM=%d count=%u", lps, chapterMgr.getCount());
-    if (!lps) {
-        // PSRAM 加载失败：后续 initChapterCache 会反复读 SD（极慢）且可能再次失败，
-        // 直接放弃打开，与 buildCache 失败路径一致
-        RDLOG("open: loadToPSRAM failed, aborting");
-        chapterMgr.unbind();
-        file.close();
-        filePath = "";
-        fileSize = 0;
-        if (twdtSubscribed) esp_task_wdt_add(NULL);
-        return false;
-    }
-
-    if (twdtSubscribed) esp_task_wdt_add(NULL);
+    chapterMgr.attachOrStartIndex();   // O(1) 指纹 + 挂载索引或启动后台 + 虚拟分段
+    if (progressCb) progressCb(1, 1);
 
     uint32_t savedOffset = loadProgress();
-    BKLOG("open: loadProgress offset=%lu", savedOffset);
-    RDLOG("loaded progress offset=%lu (fileSize=%lu)", savedOffset, fileSize);
     if (savedOffset >= fileSize) savedOffset = 0;
-
-    uint32_t totalCh = chapterMgr.getCount();
-    uint32_t currentCh = 0;
-    if (totalCh > 0) {
-        currentCh = chapterMgr.getCurrentIndex(savedOffset);
-        if (currentCh >= totalCh) currentCh = totalCh - 1;
-    }
-    BKLOG("open: totalCh=%u currentCh=%u", totalCh, currentCh);
-
-    // 初始化 SD 卡二级缓存（单文件槽位 LRU，解决磨损/膨胀/碎片化）
-    // 失败不致命：仅退化为 PSRAM 三章缓存（功能完整，仅切章稍慢）
-    //
-    // bookHash 混入屏幕/字体/边距配置指纹 + 文件大小：
-    //   1. 固件升级换屏/换字体/换边距后，旧缓存页排版失效（行宽/页行数不同）。
-    //      指纹变化 → hash 变化 → 旧 slot 不再匹配 → 缓存 miss → 重新排版。
-    //   2. 用户删除书籍后上传同名新书（路径相同但内容不同），fileSize 变化 → 
-    //      hash 变化 → 缓存 miss → 不会读到旧书的过期页面。
-    //   避免"换屏/换书后看到错版排版"这种隐蔽 bug。
-    {
-        // 配置指纹：屏幕宽高/边距/字体行高/页行数/最大行宽 + 文件大小
-        // 注意：不能用指针类型双关（uint16_t*/uint32_t* 指向 uint8_t[]），
-        // 因为 uint32_t* 的索引计算可能超出 buffer 范围（如 p32[7] = offset 28 > 18）。
-        // 用 memcpy 安全且无严格别名问题。
-        uint8_t fp[18];
-        uint16_t u16;
-        u16 = (uint16_t)screenWidth;     memcpy(fp + 0,  &u16, 2);
-        u16 = (uint16_t)screenHeight;    memcpy(fp + 2,  &u16, 2);
-        fp[4] = (uint8_t)leftMargin;
-        fp[5] = (uint8_t)rightMargin;
-        fp[6] = (uint8_t)topMargin;
-        fp[7] = (uint8_t)bottomMargin;
-        u16 = (uint16_t)fontLineHeight; memcpy(fp + 8,  &u16, 2);
-        u16 = (uint16_t)pageLines;       memcpy(fp + 10, &u16, 2);
-        u16 = (uint16_t)maxLineWidth;    memcpy(fp + 12, &u16, 2);
-        memcpy(fp + 14, &fileSize, 4);   // 14..17: file content fingerprint
-        ReaderCache::computeBookHashEx(filePath, fp, sizeof(fp), bookHash);
-    }
-    if (!sdCacheReady) {
-        if (sdCache.init()) {
-            // 分配序列化/反序列化复用缓冲区（必须 >= SLOT_SIZE，否则缓存读写会溢出）
-            sdCacheBuf = (uint8_t*)heap_caps_malloc(ReaderCache::SLOT_SIZE,
-                                                     MALLOC_CAP_SPIRAM);
-            if (!sdCacheBuf) {
-                BKLOG("open: sdCacheBuf alloc failed (%u bytes), SD cache disabled",
-                      (unsigned)ReaderCache::SLOT_SIZE);
-                sdCache.deinit();
-            } else {
-                sdCacheReady = true;   // sdCacheReady 为真时 sdCacheBuf 必非空（I5）
-                BKLOG("open: SD cache ready, buf=%p", sdCacheBuf);
-            }
-        } else {
-            BKLOG("open: SD cache init failed, PSRAM-only");
-        }
-    }
-
-    initChapterCache(currentCh);
-
-    if (!chTextCache[1].valid || chTextCache[1].pages.empty()) {
-        // 章节缓存构建失败（通常 PSRAM 不足），无法阅读，中止打开
-        BKLOG("open: chapter cache build FAILED (PSRAM low?), aborting");
-        releaseAllChapterCaches();
+    uint32_t ch = chapterMgr.getCurrentIndex(savedOffset);
+    uint32_t chStart = chapterStartOf(ch);
+    if (!loadPageAtChapter(ch, savedOffset, savedOffset == chStart)) {
+        BKLOG("open: loadPageAtChapter FAILED");
         chapterMgr.unbind();
         file.close();
         filePath = "";
         fileSize = 0;
         return false;
     }
-
-    {
-        int32_t found = findPageByOffset(1, savedOffset);
-        BKLOG("open: findPageByOffset=%d pages=%u", found, chTextCache[1].pages.size());
-        if (found >= 0) {
-            currentPageInChapter = found;
-        } else {
-            currentPageInChapter = 0;
-        }
-        currentOffset = chTextCache[1].pages[currentPageInChapter].startOffset;
-    }
-
-    RDLOG("open() done: ch=%u/%u pageInCh=%d offset=%lu",
-          currentCh, totalCh, (int)currentPageInChapter, currentOffset);
-    BKLOG("open: DONE offset=%lu", currentOffset);
-
-    // 初始化定期自动保存状态（当前进度已从文件加载，无需立即写回）
+    currentPageInChapter = 0;
     lastSaveTime = millis();
     lastSavedOffset = currentOffset;
-
+    lastIndexEpoch = chapterMgr.getIndexEpoch();
+    BKLOG("open: DONE ch=%u/%u offset=%lu", ch, chapterMgr.getCount(), currentOffset);
     return true;
 }
 
 void Reader::close() {
     if (file) {
-        file.close();       // 先关闭 txt 文件，避免 saveProgress 写 SD 时文件仍打开
-        saveProgress();     // 再写进度文件（filePath / currentOffset 仍有效）
+        file.close();
+        saveProgress();
     }
+    chapterMgr.unbind();
+    curPage = CachedPage();
+    nextPageCache = CachedPage();
+    hasNextCache = false;
+    prevBatch.clear();
     filePath = "";
     fileSize = 0;
     currentOffset = 0;
-    lastSavedOffset = 0;   // 重置，避免跨书时 maybeAutoSave 误判"offset未变"
+    currentChapter = 0;
+    currentPageInChapter = 0;
+    lastSavedOffset = 0;
     font = nullptr;
-
-    releaseAllChapterCaches();
-    chapterMgr.unbind();
-
-    // 关闭 SD 卡二级缓存：deinit 内部已调用 flush() 写入 LRU 计数器，
-    // 关闭 "r+" 文件句柄（f_close 触发 f_sync 确保缓冲数据落盘）
-    if (sdCacheReady) {
-        sdCache.deinit();   // 内部：flush() + cacheFile.close() + initialized=false
-        sdCacheReady = false;
-    }
-    heap_caps_free(sdCacheBuf);
-    sdCacheBuf = nullptr;
 }
 
-// ========== 翻页（内存缓存路径） ==========
+// ========== 翻页（单页窗口 + 有界前探） ==========
 
 bool Reader::nextPage() {
-    if (!file || !chTextCache[1].valid || chTextCache[1].pages.empty()) return false;
-
-    if (currentPageInChapter + 1 < (int32_t)chTextCache[1].pages.size()) {
-        currentPageInChapter++;
-        currentOffset = chTextCache[1].pages[currentPageInChapter].startOffset;
-
-        // 距章尾 ≤ PRERENDER_THRESHOLD 页时，预渲染下下章到暂存区
-        int remaining = (int32_t)chTextCache[1].pages.size() - currentPageInChapter - 1;
-        if (remaining <= PRERENDER_THRESHOLD && !preRenderBuf.valid) {
-            uint32_t totalCh = chapterMgr.getCount();
-            if ((uint32_t)(cachedChapterCenter + 2) < totalCh) {
-                renderToPreBuffer( (uint32_t)(cachedChapterCenter + 2));
-            }
+    if (!file) return false;
+    syncIndex();
+    if (hasNextCache) {
+        if (prevBatch.size() >= 16) prevBatch.erase(prevBatch.begin());
+        prevBatch.push_back(std::move(curPage));
+        curPage = std::move(nextPageCache);
+        hasNextCache = false;
+    } else {
+        uint32_t nextOff = curPage.endOffset;
+        if (nextOff >= chapterEndOf(currentChapter)) {
+            uint32_t nextCh = currentChapter + 1;
+            if (nextCh >= chapterMgr.getCount()) return false;
+            if (!loadPageAtChapter(nextCh, chapterStartOf(nextCh), true)) return false;
+            currentPageInChapter = 0;
+            maybeAutoSave();
+            return true;
         }
-        maybeAutoSave();
-        return true;
+        CachedPage page;
+        if (!preparePage(currentChapter, nextOff, curPage.nextPageIndent,
+                         chapterEndOf(currentChapter), page)) return false;
+        if (prevBatch.size() >= 16) prevBatch.erase(prevBatch.begin());
+        prevBatch.push_back(std::move(curPage));
+        curPage = std::move(page);
+        prefetchForward();
     }
-
-    if (!chTextCache[2].valid || chTextCache[2].pages.empty()) return false;
-
-    shiftCacheForward();
-    currentPageInChapter = 0;
-    currentOffset = chTextCache[1].pages[0].startOffset;
+    currentChapter = curPage.chapterIndex;
+    currentOffset = curPage.startOffset;
+    currentPageInChapter++;
     maybeAutoSave();
     return true;
 }
 
 bool Reader::prevPage() {
-    if (!file || !chTextCache[1].valid || chTextCache[1].pages.empty()) return false;
-
-    if (currentPageInChapter > 0) {
-        currentPageInChapter--;
-        currentOffset = chTextCache[1].pages[currentPageInChapter].startOffset;
-
-        // 距章首 ≤ PRERENDER_THRESHOLD 页时，预渲染前前章到暂存区
-        if (currentPageInChapter <= PRERENDER_THRESHOLD && !preRenderBuf.valid && cachedChapterCenter > 0) {
-            if (cachedChapterCenter > 1) {
-                renderToPreBuffer( (uint32_t)(cachedChapterCenter - 2));
-            }
-        }
-        maybeAutoSave();
-        return true;
-    }
-
-    if (!chTextCache[0].valid || chTextCache[0].pages.empty()) return false;
-
-    shiftCacheBackward();
-    currentPageInChapter = (int32_t)chTextCache[1].pages.size() - 1;
-    currentOffset = chTextCache[1].pages[currentPageInChapter].startOffset;
+    if (!file) return false;
+    syncIndex();
+    if (prevBatch.empty() && !fillPrevBatch()) return false;
+    nextPageCache = std::move(curPage);
+    hasNextCache = true;
+    curPage = std::move(prevBatch.back());
+    prevBatch.pop_back();
+    currentChapter = curPage.chapterIndex;
+    currentOffset = curPage.startOffset;
+    if (currentPageInChapter > 0) currentPageInChapter--;
     maybeAutoSave();
     return true;
 }
 
-// ========== 跳转 ==========
+// ========== 跳转（O(1) 定长索引 + 单页排版） ==========
 
 bool Reader::jumpToOffset(uint32_t byteOffset) {
     if (!file || byteOffset >= fileSize) return false;
-
-    uint32_t totalCh = chapterMgr.getCount();
-    if (totalCh == 0) return false;
-
-    uint32_t targetCh = chapterMgr.getCurrentIndex(byteOffset);
-    if (targetCh >= totalCh) targetCh = totalCh - 1;
-
-    if (targetCh == (uint32_t)cachedChapterCenter) {
-        int32_t found = findPageByOffset(1, byteOffset);
-        if (found >= 0) {
-            currentPageInChapter = found;
-            currentOffset = chTextCache[1].pages[found].startOffset;
-            maybeAutoSave();
-            return true;
-        }
-    }
-
-    initChapterCache(targetCh);
-    if (!chTextCache[1].valid || chTextCache[1].pages.empty()) return false;
-
-    int32_t found = findPageByOffset(1, byteOffset);
-    currentPageInChapter = (found >= 0) ? found : 0;
-    currentOffset = chTextCache[1].pages[currentPageInChapter].startOffset;
+    syncIndex();
+    uint32_t ch = chapterMgr.getCurrentIndex(byteOffset);
+    uint32_t chStart = chapterStartOf(ch);
+    if (!loadPageAtChapter(ch, byteOffset, byteOffset == chStart)) return false;
+    currentPageInChapter = 0;
     maybeAutoSave();
     return true;
 }
 
 bool Reader::jumpToChapter(uint32_t chapterIndex) {
     if (!file) return false;
-
-    uint32_t totalCh = chapterMgr.getCount();
-    if (totalCh == 0 || chapterIndex >= totalCh) return false;
-
-    if (chapterIndex == (uint32_t)cachedChapterCenter) {
-        currentPageInChapter = 0;
-        if (!chTextCache[1].pages.empty()) {
-            currentOffset = chTextCache[1].pages[0].startOffset;
-        }
-        maybeAutoSave();
-        return true;
-    }
-
-    // 相邻前章（slot 0）
-    if (cachedChapterCenter >= 1 && chapterIndex == (uint32_t)(cachedChapterCenter - 1)
-        && chTextCache[0].valid) {
-        shiftCacheBackward();
-        currentPageInChapter = 0;
-        currentOffset = chTextCache[1].pages[0].startOffset;
-        maybeAutoSave();
-        return true;
-    }
-
-    // 相邻后章（slot 2）
-    if (cachedChapterCenter >= 0 && chapterIndex == (uint32_t)(cachedChapterCenter + 1)
-        && chTextCache[2].valid) {
-        shiftCacheForward();
-        currentPageInChapter = 0;
-        currentOffset = chTextCache[1].pages[0].startOffset;
-        maybeAutoSave();
-        return true;
-    }
-
-    // 远跳：三章全重建
-    initChapterCache(chapterIndex);
-    if (!chTextCache[1].valid || chTextCache[1].pages.empty()) return false;
-
+    syncIndex();
+    if (chapterIndex >= chapterMgr.getCount()) return false;
+    if (!loadPageAtChapter(chapterIndex, chapterStartOf(chapterIndex), true)) return false;
     currentPageInChapter = 0;
-    currentOffset = chTextCache[1].pages[0].startOffset;
     maybeAutoSave();
     return true;
 }
@@ -1111,12 +834,10 @@ void Reader::saveProgress() {
     uint32_t off = currentOffset;
     File f = SD_MMC.open(offsetPath(), FILE_WRITE);
     if (f) {
-        size_t written = f.write((uint8_t*)&off, 4);
-        if (written == 4) {
+        if (f.write((uint8_t*)&off, 4) == 4) {
             f.flush();
             f.close();
         } else {
-            RDLOG("saveProgress: write incomplete, removing corrupted progress");
             f.close();
             SD_MMC.remove(offsetPath());
         }
@@ -1126,7 +847,7 @@ void Reader::saveProgress() {
 void Reader::maybeAutoSave() {
     if (currentOffset == lastSavedOffset) return;
     unsigned long now = millis();
-    if (now - lastSaveTime >= AUTOSAVE_INTERVAL_MS) {  // 自动保存间隔由宏控制
+    if (now - lastSaveTime >= AUTOSAVE_INTERVAL_MS) {
         saveProgress();
         lastSavedOffset = currentOffset;
         lastSaveTime = now;
@@ -1135,44 +856,26 @@ void Reader::maybeAutoSave() {
 
 uint32_t Reader::loadProgress() {
     if (filePath.isEmpty()) return 0;
-    String op = offsetPath();
-    BKLOG("loadProgress: offsetPath='%s' exists=%d", op.c_str(), SD_MMC.exists(op));
-    File f = SD_MMC.open(op, FILE_READ);
-    if (f) {
-        uint32_t off = 0;
-        if (f.read((uint8_t*)&off, 4) == 4) {
-            f.close();
-            BKLOG("loadProgress: read off=%lu fileSize=%lu", off, fileSize);
-            if (off > 0 && off < fileSize) return off;
-        } else {
-            BKLOG("loadProgress: read FAILED");
-            f.close();
-        }
-    } else {
-        BKLOG("loadProgress: open FAILED");
-    }
-    return 0;
+    File f = SD_MMC.open(offsetPath(), FILE_READ);
+    if (!f) return 0;
+    uint32_t off = 0;
+    if (f.read((uint8_t*)&off, 4) != 4) off = 0;
+    f.close();
+    return (off < fileSize) ? off : 0;
 }
-
-// ========== 缓存路径 ==========
 
 String Reader::cacheDirPath() const {
     if (filePath.isEmpty()) return "";
-    String p = "/cache/" + Reader::getBookBaseName(filePath) + "/";
-    BKLOG("cacheDirPath='%s' len=%d", p.c_str(), p.length());
-    return p;
+    return "/cache/" + Reader::getBookBaseName(filePath) + "/";
 }
 
 String Reader::offsetPath() const {
     return cacheDirPath() + "progress.offset";
 }
 
-// ========== 缓存目录管理 ==========
-
 void Reader::removeCacheByBookPath(const String& bookPath) {
     String dir = "/cache/" + Reader::getBookBaseName(bookPath) + "/";
     if (!SD_MMC.exists(dir)) return;
-
     File d = SD_MMC.open(dir);
     if (d && d.isDirectory()) {
         File f = d.openNextFile();
@@ -1185,229 +888,4 @@ void Reader::removeCacheByBookPath(const String& bookPath) {
         d.close();
     }
     SD_MMC.rmdir(dir);
-}
-
-// ============================================================================
-// SD 卡二级缓存：章节序列化/反序列化
-// ----------------------------------------------------------------------------
-// 格式（小端字节序，ESP32 原生）：
-//   [4B magic 0x43504143 "CPAC"]
-//   [4B chapterIndex]
-//   [2B pageCount]
-//   [2B version = 1]
-//   [2B maxPageLines]   // 编译期常量，写入用于反序列化时校验一致性
-//   [2B reserved=0]
-//   For each page (pageCount 次):
-//     [4B startOffset]
-//     [1B lineCount]
-//     [MAX_PAGE_LINES bytes lineLetterSpace]
-//     [2B textLen]
-//     [textLen bytes text]      // UTF-8 文本，\n 分隔
-//
-// 每页开销 = 4 + 1 + MAX_PAGE_LINES + 2 字节
-// 200x200 屏 (MAX_PAGE_LINES=25): 32 字节/页 + 文本
-// 100 页章节典型大小: ~20-30KB，远小于 SLOT_SIZE=256KB
-// ============================================================================
-
-namespace {
-    constexpr uint32_t SER_MAGIC = 0x43504143;   // "CPAC" little-endian
-    constexpr uint16_t SER_VERSION = 1;
-    constexpr uint32_t SER_HEADER_SIZE = 16;
-    // 每页固定开销：4B startOffset + 1B lineCount + MAX_PAGE_LINES B letterSpace + 2B textLen
-    // 仅作文档说明，未使用（实际写入逻辑硬编码字段顺序）
-    // constexpr uint32_t SER_PAGE_HEADER_SIZE = 4 + 1 + MAX_PAGE_LINES + 2;
-
-    // 安全写入：检查 buffer 剩余空间，避免溢出
-    inline bool writeBytes(uint8_t* buf, size_t bufSize, size_t& offset,
-                           const void* data, size_t len) {
-        if (offset + len > bufSize) return false;
-        memcpy(buf + offset, data, len);
-        offset += len;
-        return true;
-    }
-    // 安全读取：检查 buffer 剩余空间
-    inline bool readBytes(const uint8_t* buf, size_t bufSize, size_t& offset,
-                          void* out, size_t len) {
-        if (offset + len > bufSize) return false;
-        memcpy(out, buf + offset, len);
-        offset += len;
-        return true;
-    }
-}
-
-size_t Reader::serializeChapter(const ChapterTextCache& cache,
-                                 uint8_t* buffer, size_t bufSize) const {
-    if (!buffer || bufSize < SER_HEADER_SIZE) return 0;
-
-    // 逐字段写入，writeBytes 检查剩余空间；返回 0 表示缓冲区不足或超出 uint16_t 页数上限
-    size_t pageCount = cache.pages.size();
-    if (pageCount > 65535) return 0;  // uint16_t 范围限制
-
-    // ---- 写 header ----
-    size_t offset = 0;
-    uint32_t magic = SER_MAGIC;
-    uint16_t version = SER_VERSION;
-    uint16_t mpLines = (uint16_t)MAX_PAGE_LINES;
-    uint16_t reserved = 0;
-    // chapterIndex 通过 cache.chapterIndex 读取
-    uint32_t chapterIdx = cache.chapterIndex;
-    uint16_t pc16 = (uint16_t)pageCount;
-
-    if (!writeBytes(buffer, bufSize, offset, &magic,      4)) return 0;
-    if (!writeBytes(buffer, bufSize, offset, &chapterIdx, 4)) return 0;
-    if (!writeBytes(buffer, bufSize, offset, &pc16,       2)) return 0;
-    if (!writeBytes(buffer, bufSize, offset, &version,     2)) return 0;
-    if (!writeBytes(buffer, bufSize, offset, &mpLines,     2)) return 0;
-    if (!writeBytes(buffer, bufSize, offset, &reserved,    2)) return 0;
-
-    // ---- 写每页 ----
-    for (size_t i = 0; i < pageCount; i++) {
-        const CachedPage& pg = cache.pages[i];
-
-        // textLen 用 uint16_t，限制单页文本最大 64KB（实际远小于）
-        // 注意：MAX_OUT_TEXT_LEN=8192，单页文本不会超过 8KB
-        uint32_t textLen = (uint32_t)pg.text.length();
-        if (textLen > 65535) {
-            // 文本过长（理论上不该发生，因 layoutPage 用 MAX_OUT_TEXT_LEN 截断）
-            RDLOG("serializeChapter: page %u textLen=%u too long, abort",
-                  (unsigned)i, textLen);
-            return 0;
-        }
-        uint16_t tLen16 = (uint16_t)textLen;
-        uint32_t startOff = pg.startOffset;
-        uint8_t lineCnt = pg.lineCount;
-
-        if (!writeBytes(buffer, bufSize, offset, &startOff, 4)) return 0;
-        if (!writeBytes(buffer, bufSize, offset, &lineCnt,  1)) return 0;
-        // lineLetterSpace 固定 MAX_PAGE_LINES 字节
-        if (!writeBytes(buffer, bufSize, offset,
-                        pg.lineLetterSpace, MAX_PAGE_LINES)) return 0;
-        if (!writeBytes(buffer, bufSize, offset, &tLen16,    2)) return 0;
-        if (textLen > 0) {
-            if (!writeBytes(buffer, bufSize, offset,
-                            pg.text.c_str(), textLen)) return 0;
-        }
-    }
-
-    return offset;
-}
-
-bool Reader::deserializeChapter(ChapterTextCache& cache,
-                                const uint8_t* buffer, size_t dataLen) const {
-    if (!buffer || dataLen < SER_HEADER_SIZE) return false;
-
-    size_t offset = 0;
-    uint32_t magic = 0;
-    uint32_t chapterIdx = 0;
-    uint16_t pc16 = 0;
-    uint16_t version = 0;
-    uint16_t mpLines = 0;
-    uint16_t reserved = 0;
-
-    if (!readBytes(buffer, dataLen, offset, &magic,      4)) return false;
-    if (!readBytes(buffer, dataLen, offset, &chapterIdx, 4)) return false;
-    if (!readBytes(buffer, dataLen, offset, &pc16,       2)) return false;
-    if (!readBytes(buffer, dataLen, offset, &version,    2)) return false;
-    if (!readBytes(buffer, dataLen, offset, &mpLines,    2)) return false;
-    if (!readBytes(buffer, dataLen, offset, &reserved,    2)) return false;
-
-    if (magic != SER_MAGIC) {
-        RDLOG("deserializeChapter: magic mismatch 0x%08X", magic);
-        return false;
-    }
-    if (version != SER_VERSION) {
-        RDLOG("deserializeChapter: version mismatch %u", version);
-        return false;
-    }
-    // MAX_PAGE_LINES 必须与当前编译期一致
-    // 否则 lineLetterSpace 数组大小不匹配，反序列化会读到错位数据
-    if (mpLines != (uint16_t)MAX_PAGE_LINES) {
-        RDLOG("deserializeChapter: MAX_PAGE_LINES mismatch file=%u cur=%u",
-              mpLines, (uint16_t)MAX_PAGE_LINES);
-        return false;
-    }
-    // reserved 必须为 0（向前兼容预留）
-    if (reserved != 0) {
-        RDLOG("deserializeChapter: reserved != 0 (%u), unknown format", reserved);
-        return false;
-    }
-
-    // 合理性检查：pageCount 在合理范围（避免损坏数据导致分配超大 vector）
-    // 单章页数理论上限：fileSize / (pageLines × 1) ≈ 100MB / 6 = 16M 页，但实际
-    // 单章不会超过 10000 页（一本百万字小说约 5000-10000 页）
-    if (pc16 > 2000) {
-        RDLOG("deserializeChapter: pageCount %u too large, suspect corruption", pc16);
-        return false;
-    }
-
-    // 清空目标，准备反序列化
-    cache.pages.clear();
-    cache.pages.reserve(pc16);
-    cache.chapterIndex = chapterIdx;
-
-    // ---- 逐页反序列化 ----
-    for (uint16_t i = 0; i < pc16; i++) {
-        uint32_t startOff = 0;
-        uint8_t  lineCnt = 0;
-        uint16_t tLen16 = 0;
-
-        if (!readBytes(buffer, dataLen, offset, &startOff, 4)) {
-            RDLOG("deserializeChapter: page %u read startOff failed", i);
-            return false;
-        }
-        if (!readBytes(buffer, dataLen, offset, &lineCnt,  1)) {
-            RDLOG("deserializeChapter: page %u read lineCnt failed", i);
-            return false;
-        }
-        // lineLetterSpace: MAX_PAGE_LINES 字节
-        uint8_t lineSpace[MAX_PAGE_LINES];
-        if (!readBytes(buffer, dataLen, offset, lineSpace, MAX_PAGE_LINES)) {
-            RDLOG("deserializeChapter: page %u read lineSpace failed", i);
-            return false;
-        }
-        if (!readBytes(buffer, dataLen, offset, &tLen16, 2)) {
-            RDLOG("deserializeChapter: page %u read textLen failed", i);
-            return false;
-        }
-
-        // textLen 合理性检查：单页文本不应超过 MAX_OUT_TEXT_LEN
-        if (tLen16 > MAX_OUT_TEXT_LEN) {
-            RDLOG("deserializeChapter: page %u textLen %u > MAX %d",
-                  i, tLen16, MAX_OUT_TEXT_LEN);
-            return false;
-        }
-
-        // 读取文本（可能为空页）
-        String text;
-        if (tLen16 > 0) {
-            // 检查 buffer 剩余空间足够
-            if (offset + tLen16 > dataLen) {
-                RDLOG("deserializeChapter: page %u text overflow", i);
-                return false;
-            }
-            // 使用 String(const char*, size_t) 构造函数直接复制字节
-            // 避免在栈上分配 MAX_OUT_TEXT_LEN+1=8KB 的临时缓冲区（会撑爆 ESP32 任务栈）
-            // 该构造函数按长度精确复制，即使数据中含 \0 也安全
-            text = String((const char*)(buffer + offset), (unsigned int)tLen16);
-            offset += tLen16;
-        }
-
-        // 检查 startOffset 合理性（不应超过 fileSize）
-        // 注意：cache 中可能跨章，但 startOffset 不应超过当前文件大小
-        if (startOff > fileSize) {
-            RDLOG("deserializeChapter: page %u startOff %lu > fileSize %lu",
-                  i, startOff, fileSize);
-            return false;
-        }
-
-        CachedPage page;
-        page.text = std::move(text);
-        page.startOffset = startOff;
-        page.lineCount = lineCnt;
-        memcpy(page.lineLetterSpace, lineSpace, MAX_PAGE_LINES);
-        cache.pages.push_back(std::move(page));
-    }
-
-    cache.valid = true;
-    return true;
 }
