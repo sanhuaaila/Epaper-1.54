@@ -12,7 +12,7 @@
 //   - 后台独立任务：独立 File 句柄、8KB 分片、让出 CPU、原子提交、零 LVGL
 // ============================================================================
 
-#define CH_DEBUG 1
+#define CH_DEBUG 0
 #if CH_DEBUG
   #define CHLOG(fmt, ...) Serial.printf("[CHIDX] " fmt "\n", ##__VA_ARGS__)
 #else
@@ -77,9 +77,17 @@ uint32_t utf8Codepoint(const uint8_t* p, int& used) {
     return cp;
 }
 
-// 中文数字 → 数值（支持 一..九十九九 / 第一百二十三）
+// 中文数字 → 数值（显式码位表，避免 CJK 码位非连续导致区间判断错误）
 uint32_t chineseNumber(const uint8_t* p, int len, int& usedBytes) {
-    static const uint32_t DIGIT[10] = {0,1,2,3,4,5,6,7,8,9};
+    struct { uint32_t cp; uint32_t val; } const DIGITS[] = {
+        {0x96F6, 0}, {0x3007, 0},                             // 零 〇
+        {0x4E00, 1}, {0x4E8C, 2}, {0x4E09, 3},               // 一 二 三
+        {0x56DB, 4}, {0x4E94, 5}, {0x516D, 6},               // 四 五 六
+        {0x4E03, 7}, {0x516B, 8}, {0x4E5D, 9},               // 七 八 九
+        {0x4E24, 2}, {0x4FE9, 2},                             // 两 俩
+        {0x58F9, 1}, {0x8D30, 2}, {0x53C1, 3}, {0x56DB, 4}, // 壹 贰 叁 肆
+        {0x4F0D, 5}, {0x9646, 6}, {0x67D2, 7}, {0x634C, 8}, {0x7396, 9}  // 伍 陆 柒 捌 玖
+    };
     uint32_t total = 0, cur = 0;
     int i = 0;
     while (i < len) {
@@ -87,24 +95,16 @@ uint32_t chineseNumber(const uint8_t* p, int len, int& usedBytes) {
         if (ulen > len - i) break;
         uint32_t cp = utf8Codepoint(p + i, ulen);
         uint32_t d = 0, unit = 0;
-        if (cp == 0x96F6 || cp == 0x3007) d = 0;                              // 零 〇
-        else if (cp >= 0x4E00 && cp <= 0x4E09) d = DIGIT[cp - 0x4E00];         // 一二三
-        else if (cp == 0x4E24 || cp == 0x4E8C) d = 2;                          // 两 二
-        else if (cp >= 0x4E94 && cp <= 0x4E5D) d = DIGIT[cp - 0x4E94 + 4];     // 四..九
-        else if (cp == 0x58F9) d = 1;                                          // 壹
-        else if (cp == 0x8D30 || cp == 0x8CAB) d = 2;                          // 贰 两
-        else if (cp == 0x53C1) d = 3;
-        else if (cp == 0x56DB) d = 4;
-        else if (cp == 0x4E94) d = 5;
-        else if (cp == 0x516D || cp == 0x967D) d = 6;
-        else if (cp == 0x4E03 || cp == 0x67D4) d = 7;
-        else if (cp == 0x516B || cp == 0x516B) d = 8;
-        else if (cp == 0x4E5D) d = 9;
-        else if (cp == 0x5341 || cp == 0x62FE) unit = 10;                      // 十 拾
-        else if (cp == 0x767E || cp == 0x4F70) unit = 100;                     // 百 佰
-        else if (cp == 0x5343 || cp == 0x4EDF) unit = 1000;                    // 千 仟
-        else break;
-
+        bool isDigit = false;
+        for (auto &e : DIGITS) {
+            if (e.cp == cp) { d = e.val; isDigit = true; break; }
+        }
+        if (!isDigit) {
+            if (cp == 0x5341 || cp == 0x62FE) unit = 10;        // 十 拾
+            else if (cp == 0x767E || cp == 0x4F70) unit = 100;  // 百 佰
+            else if (cp == 0x5343 || cp == 0x4EDF) unit = 1000; // 千 仟
+            else break;
+        }
         if (unit) { total += (cur ? cur : 1) * unit; cur = 0; }
         else      { cur = cur * 10 + d; }
         i += ulen;

@@ -3,16 +3,11 @@
 #include "user_config.h"
 #include <vector>
 
-// MP3 解码器（条件编译）
-#if __has_include("src/minimp3.h")
+// MP3 解码器（内置 minimp3）
 #define MINIMP3_IMPLEMENTATION
 extern "C" {
 #include "src/minimp3.h"
 }
-#define HAS_MINIMP3 1
-#else
-#define HAS_MINIMP3 0
-#endif
 
 MusicPlayer::MusicPlayer() {}
 
@@ -494,7 +489,6 @@ bool MusicPlayer::playWAV(File& file) {
 // ========== MP3 播放 ==========
 
 bool MusicPlayer::playMP3(File& file) {
-#if HAS_MINIMP3
     // mp3dec_t 约 7KB，必须从堆分配避免栈溢出
     mp3dec_t* mp3d = (mp3dec_t*)malloc(sizeof(mp3dec_t));
     const size_t readBufSize = 4096;
@@ -593,10 +587,4 @@ bool MusicPlayer::playMP3(File& file) {
 
     cleanup();
     return true;
-
-#else
-    // minimp3 未安装，跳过 MP3
-    (void)file;
-    return false;
-#endif
 }

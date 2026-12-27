@@ -12,7 +12,7 @@
   #define RDLOG(...)
 #endif
 
-#define BOOK_DEBUG 1
+#define BOOK_DEBUG 0
 #if BOOK_DEBUG
   #define BKLOG(fmt, ...) Serial.printf("[BOOK] " fmt "\n", ##__VA_ARGS__)
 #else

@@ -1631,15 +1631,8 @@ bool mountSDCard() {
     if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
         return false;
     }
-    // 1-bit 模式（该硬件只接 D0/CLK/CMD 三线），从高速到低速降频重试
-    int freqs[] = {40000, 20000, 10000, 5000};
-    for (int freq : freqs) {
-        if (SD_MMC.begin("/sdcard", true, false, freq)) {
-            return true;
-        }
-        delay(200);
-    }
-    return false;
+    // 1-bit 模式（该硬件只接 D0/CLK/CMD 三线），固定 20MHz 单次初始化
+    return SD_MMC.begin("/sdcard", true, false, 20000);
 }
 
 void scanBookshelf() {
@@ -1719,25 +1712,12 @@ void updateBookmarkSelection(int oldIndex, int newIndex) {
 }
 
 void displayCurrentPage() {
-    Serial.printf("[BOOK] displayCurrentPage: enter\n");
-    const CachedPage* page = reader.getCurrentCachedPage();
-    Serial.printf("[BOOK] displayCurrentPage: page=%p\n", page);
-    if (!page) {
-        Serial.printf("[BOOK] displayCurrentPage: page NULL -> return\n");
-        return;
-    }
-    Serial.printf("[BOOK] displayCurrentPage: page text len=%u lineCount=%u\n",
-                  page->text.length(), page->lineCount);
-    displayReaderPage(*page);
-    Serial.printf("[BOOK] displayCurrentPage: done\n");
+    displayReaderPage(*reader.getCurrentCachedPage());
 }
 
 void updateMenuSelection() {
     for (int i = 0; i < MENU_OPTION_COUNT; i++) {
-        if (menuOptionLabels[i] == NULL) {
-            menuOptionLabels[i] = NULL;
-            continue;
-        }
+        if (!menuOptionLabels[i]) continue;
         if (i == menuSelectedIndex) {
             lv_obj_set_style_bg_color(menuOptionLabels[i], lv_color_black(), 0);
             lv_obj_set_style_bg_opa(menuOptionLabels[i], LV_OPA_COVER, 0);

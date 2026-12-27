@@ -16,7 +16,7 @@ void audio_bsp_init(void);
 void audio_set_volume(uint8_t vol);
 
 // 开始播放（配置采样率等参数）
-// 返回 true=codec 打开成功, false=失败（playback 为空或 esp_codec_dev_open 失败）
+// 返回 true=codec 打开成功, false=esp_codec_dev_open 失败
 bool audio_play_start(int sample_rate, int channels, int bits_per_sample);
 
 // 写入 PCM 数据

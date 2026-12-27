@@ -11,7 +11,7 @@
 // TextImport 实现：流式、有界缓冲、单一后台所有权、原子替换
 // ============================================================================
 
-#define IMPORT_DEBUG 1
+#define IMPORT_DEBUG 0
 #if IMPORT_DEBUG
   #define IMPLOG(fmt, ...) Serial.printf("[IMPORT] " fmt "\n", ##__VA_ARGS__)
 #else
