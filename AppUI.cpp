@@ -8,12 +8,14 @@
 #include <time.h>
 #include "upload_html.h"
 #include "TextImport.h"
+#include "SDFont.h"
 #include "provisioning_html.h"
 
 extern void updateBatteryDisplay();
 extern void scanBookshelf();
+extern void displayCurrentPage();
 
-#define UPLOAD_BUF_SIZE 32768
+#define UPLOAD_BUF_SIZE 8192
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufPos = 0;
 static bool uploadWriteFailed = false;  // 跟踪 SD 写入是否失败
@@ -153,7 +155,11 @@ int settingsShutdownOptionIdx = 4;  // 默认永不
 int settingsLockOptionIdx = 2;      // 默认10分钟
 unsigned long settingsAutoShutdownMs = 0;          // 默认永不
 unsigned long settingsAutoLockMs = 600000UL;       // 默认10分钟
-static lv_obj_t *settingsItemLabels[SETTINGS_ITEM_COUNT] = {NULL, NULL, NULL, NULL, NULL};
+static lv_obj_t *settingsItemLabels[SETTINGS_ITEM_COUNT] = {NULL};
+int settingsFontSize = DEFAULT_FONT_SIZE;
+bool settingsLayoutOptimize = true;
+std::vector<uint8_t> availableFontSizes;
+static int settingsScrollOffset = 0;
 
 // 关机时间预设：0=15分钟, 1=30分钟, 2=45分钟, 3=60分钟, 4=永不
 static const unsigned long SHUTDOWN_OPTIONS[SHUTDOWN_OPTION_COUNT] = {900000UL, 1800000UL, 2700000UL, 3600000UL, 0};
@@ -597,7 +603,6 @@ void createSelectPage() {
 // ========== 系统设置页面 ==========
 
 void updateSettingsDisplay() {
-    // 刷新关机/锁屏选项文字（切换选项后调用）
     if (settingsItemLabels[0]) {
         String s = "关机: ";
         s += SHUTDOWN_OPTION_NAMES[settingsShutdownOptionIdx];
@@ -608,19 +613,42 @@ void updateSettingsDisplay() {
         s += LOCK_OPTION_NAMES[settingsLockOptionIdx];
         lv_label_set_text(settingsItemLabels[1], s.c_str());
     }
+    if (settingsItemLabels[2]) {
+        lv_label_set_text_fmt(settingsItemLabels[2], "字号: %dpx", settingsFontSize);
+    }
+    if (settingsItemLabels[3]) {
+        String s = "排版优化: ";
+        s += settingsLayoutOptimize ? "开" : "关";
+        lv_label_set_text(settingsItemLabels[3], s.c_str());
+    }
 }
 
 void updateSettingsHighlight() {
+    // 可见行数随字号变化，滚动保证选中项始终在可视区内
+    int visible = (SCREEN_HEIGHT - 40 - BOTTOM_MARGIN) / LIST_LINE_H;
+    if (visible < 1) visible = 1;
+    if (settingsSelectedIndex < settingsScrollOffset) settingsScrollOffset = settingsSelectedIndex;
+    if (settingsSelectedIndex >= settingsScrollOffset + visible) {
+        settingsScrollOffset = settingsSelectedIndex - visible + 1;
+    }
     for (int i = 0; i < SETTINGS_ITEM_COUNT; i++) {
-        if (!settingsItemLabels[i]) continue;
+        lv_obj_t* lbl = settingsItemLabels[i];
+        if (!lbl) continue;
+        int row = i - settingsScrollOffset;
+        if (row < 0 || row >= visible) {
+            lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(lbl, 10, 40 + row * LIST_LINE_H);
         bool sel = (i == settingsSelectedIndex);
         if (sel) {
-            lv_obj_set_style_bg_color(settingsItemLabels[i], lv_color_black(), 0);
-            lv_obj_set_style_bg_opa(settingsItemLabels[i], LV_OPA_COVER, 0);
-            lv_obj_set_style_text_color(settingsItemLabels[i], lv_color_white(), 0);
+            lv_obj_set_style_bg_color(lbl, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(lbl, LV_OPA_COVER, 0);
+            lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
         } else {
-            lv_obj_set_style_bg_opa(settingsItemLabels[i], LV_OPA_TRANSP, 0);
-            lv_obj_set_style_text_color(settingsItemLabels[i], lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(lbl, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
         }
     }
     if (settingsPage) lv_obj_invalidate(settingsPage);
@@ -638,21 +666,18 @@ void createSettingsPage() {
     }
     lv_obj_set_style_pad_all(settingsPage, 5, 0);
 
-    // 标题
     lv_obj_t *title = lv_label_create(settingsPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "设置");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
 
-    // 分割线
     lv_obj_t *sep = lv_obj_create(settingsPage);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
     lv_obj_set_style_bg_color(sep, lv_color_black(), 0);
     lv_obj_set_style_border_width(sep, 0, 0);
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
-    // 5 个设置项（垂直列表）：关机/锁屏/同步时间/WiFi传输/闹钟
     const int ITEM_START_Y = 40;
     for (int i = 0; i < SETTINGS_ITEM_COUNT; i++) {
         settingsItemLabels[i] = lv_label_create(settingsPage);
@@ -662,12 +687,10 @@ void createSettingsPage() {
         lv_obj_set_size(settingsItemLabels[i], SEPARATOR_W, LIST_LINE_H);
     }
 
-    // 设置各项文字
     updateSettingsDisplay();
-    lv_label_set_text(settingsItemLabels[2], "同步时间");
-    lv_label_set_text(settingsItemLabels[3], "WiFi传输");
-    lv_label_set_text(settingsItemLabels[4], "闹钟");
-
+    lv_label_set_text(settingsItemLabels[4], "同步时间");
+    lv_label_set_text(settingsItemLabels[5], "WiFi传输");
+    lv_label_set_text(settingsItemLabels[6], "闹钟");
     updateSettingsHighlight();
 }
 
@@ -827,55 +850,360 @@ void saveAlarm() {
     Serial.printf("[ALARM] Saved: enabled=%d, %02d:%02d\n", alarmEnabled, alarmHour, alarmMinute);
 }
 
-void cycleShutdownOption() {
-    settingsShutdownOptionIdx = (settingsShutdownOptionIdx + 1) % SHUTDOWN_OPTION_COUNT;
-    settingsAutoShutdownMs = SHUTDOWN_OPTIONS[settingsShutdownOptionIdx];
-}
-
-void cycleLockOption() {
-    settingsLockOptionIdx = (settingsLockOptionIdx + 1) % LOCK_OPTION_COUNT;
-    settingsAutoLockMs = LOCK_OPTIONS[settingsLockOptionIdx];
-}
-
 bool loadSettings() {
-    // 默认值
-    settingsShutdownOptionIdx = 4;  // 永不
-    settingsLockOptionIdx = 2;      // 10分钟
+    settingsShutdownOptionIdx = 4;          // 永不
+    settingsLockOptionIdx = 2;              // 10分钟
+    settingsFontSize = DEFAULT_FONT_SIZE;
+    settingsLayoutOptimize = true;
 
-    if (sdMounted && SD_MMC.exists(SETTINGS_PATH)) {
-        File f = SD_MMC.open(SETTINGS_PATH, FILE_READ);
-        if (f) {
-            JsonDocument doc;
-            DeserializationError err = deserializeJson(doc, f);
-            f.close();
-            if (!err) {
-                int sIdx = doc["shutdown_idx"] | 0;
-                int lIdx = doc["lock_idx"] | 2;
-                if (sIdx >= 0 && sIdx < SHUTDOWN_OPTION_COUNT) settingsShutdownOptionIdx = sIdx;
-                if (lIdx >= 0 && lIdx < LOCK_OPTION_COUNT) settingsLockOptionIdx = lIdx;
+    if (sdMounted) {
+        SDFont::scanAvailableSizes(availableFontSizes);
+        if (SD_MMC.exists(SETTINGS_PATH)) {
+            File f = SD_MMC.open(SETTINGS_PATH, FILE_READ);
+            if (f) {
+                JsonDocument doc;
+                DeserializationError err = deserializeJson(doc, f);
+                f.close();
+                if (!err) {
+                    int sIdx = doc["shutdown_idx"] | 4;
+                    int lIdx = doc["lock_idx"] | 2;
+                    if (sIdx >= 0 && sIdx < SHUTDOWN_OPTION_COUNT) settingsShutdownOptionIdx = sIdx;
+                    if (lIdx >= 0 && lIdx < LOCK_OPTION_COUNT) settingsLockOptionIdx = lIdx;
+                    int fs = doc["font_size"] | DEFAULT_FONT_SIZE;
+                    if (fs >= SDFont::MIN_SIZE && fs <= SDFont::MAX_SIZE) settingsFontSize = fs;
+                    settingsLayoutOptimize = doc["layout_opt"] | true;
+                }
             }
         }
+        // 若保存的字号文件不存在，退回到 SD 卡上实际存在的最接近字号
+        if (!availableFontSizes.empty()) {
+            bool found = false;
+            for (uint8_t s : availableFontSizes) if (s == settingsFontSize) { found = true; break; }
+            if (!found) {
+                settingsFontSize = availableFontSizes[0];
+                for (uint8_t s : availableFontSizes) {
+                    if (abs((int)s - DEFAULT_FONT_SIZE) < abs((int)settingsFontSize - DEFAULT_FONT_SIZE))
+                        settingsFontSize = s;
+                }
+            }
+        }
+        SDFont::instance().load(settingsFontSize);
     }
 
     settingsAutoShutdownMs = SHUTDOWN_OPTIONS[settingsShutdownOptionIdx];
     settingsAutoLockMs = LOCK_OPTIONS[settingsLockOptionIdx];
-    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms\n",
-                  settingsAutoShutdownMs, settingsAutoLockMs);
+    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms, font=%dpx, layout=%d\n",
+                  settingsAutoShutdownMs, settingsAutoLockMs, settingsFontSize, (int)settingsLayoutOptimize);
     return true;
 }
 
 void saveSettings() {
     if (!sdMounted) return;
-    if (SD_MMC.exists(SETTINGS_PATH)) SD_MMC.remove(SETTINGS_PATH);
     File f = SD_MMC.open(SETTINGS_PATH, FILE_WRITE);
     if (!f) return;
     JsonDocument doc;
     doc["shutdown_idx"] = settingsShutdownOptionIdx;
     doc["lock_idx"] = settingsLockOptionIdx;
+    doc["font_size"] = settingsFontSize;
+    doc["layout_opt"] = settingsLayoutOptimize;
     serializeJson(doc, f);
     f.close();
-    Serial.printf("[SETTINGS] Saved: shutdown_idx=%d, lock_idx=%d\n",
-                  settingsShutdownOptionIdx, settingsLockOptionIdx);
+    Serial.printf("[SETTINGS] Saved: shutdown=%d, lock=%d, font=%d, layout=%d\n",
+                  settingsShutdownOptionIdx, settingsLockOptionIdx, settingsFontSize,
+                  (int)settingsLayoutOptimize);
+}
+
+// 递归刷新页面上所有对象的字体指针（字号切换后旧 lv_font_t 已释放）
+static void refreshFontRecursive(lv_obj_t* obj) {
+    if (!obj) return;
+    lv_obj_set_style_text_font(obj, &APP_FONT, 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(obj); i++) {
+        refreshFontRecursive(lv_obj_get_child(obj, i));
+    }
+}
+
+void applyFontSize(uint8_t size) {
+    if (size == settingsFontSize && SDFont::instance().isLoaded()) return;
+    if (!SDFont::instance().load(size)) return;
+    settingsFontSize = size;
+    saveSettings();
+
+    lv_obj_t* roots[] = {
+        mainPage, shelfPage, readerPage, menuPage, settingsPage, alarmPage,
+        helpPage, bookmarkPage, chapterGroupPage, chapterSelectPage, selectPage,
+        musicMainPage, musicListPage, musicPlayPage, musicSettingsPage,
+        provisioningPage, transferPage, lockScreenPage, deleteSuccessPage
+    };
+    for (lv_obj_t* r : roots) refreshFontRecursive(r);
+
+    if (reader.isOpen()) {
+        uint32_t off = reader.getCurrentOffset();
+        reader.open(currentBookPath, &APP_FONT,
+                    SCREEN_WIDTH, SCREEN_HEIGHT, LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN);
+        reader.jumpToOffset(off);
+        createReaderPage();
+        displayCurrentPage();
+    }
+    createSettingsPage();
+    updateSettingsHighlight();
+    if (currentState == STATE_SETTINGS) lv_scr_load(settingsPage);
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
+}
+
+void applyLayoutOptimize(bool on) {
+    settingsLayoutOptimize = on;
+    reader.setLayoutOptimize(on);
+    saveSettings();
+    if (reader.isOpen()) {
+        uint32_t off = reader.getCurrentOffset();
+        reader.jumpToOffset(off);
+        displayCurrentPage();
+        lv_refr_now(NULL);
+        lvgl_port_force_full_refresh();
+    }
+}
+
+// ========== 通用选项弹窗 ==========
+// 所有开关/选项类设置：长按打开弹窗 → 弹窗内短按上下选择 → 长按 PWR 确定 / 长按 BOOT 取消
+OptionModal optionModal;
+
+static int modalVisibleRows() {
+    int rows = (SCREEN_HEIGHT - 40 - LIST_LINE_H - BOTTOM_MARGIN) / LIST_LINE_H;
+    return rows < 1 ? 1 : rows;
+}
+
+void closeOptionModal() {
+    if (optionModal.page) {
+        lv_obj_del(optionModal.page);
+        optionModal.page = nullptr;
+    }
+    optionModal.labels.clear();
+    optionModal.options.clear();
+    optionModal.active = false;
+    optionModal.action = MODAL_NONE;
+    optionModal.selected = 0;
+    optionModal.scrollOffset = 0;
+}
+
+void updateOptionModal() {
+    if (!optionModal.active) return;
+    int visible = modalVisibleRows();
+    int n = (int)optionModal.options.size();
+    if (optionModal.selected < optionModal.scrollOffset) optionModal.scrollOffset = optionModal.selected;
+    if (optionModal.selected >= optionModal.scrollOffset + visible) {
+        optionModal.scrollOffset = optionModal.selected - visible + 1;
+    }
+    for (int i = 0; i < (int)optionModal.labels.size(); i++) {
+        lv_obj_t* lbl = optionModal.labels[i];
+        int row = i - optionModal.scrollOffset;
+        if (row < 0 || row >= visible || i >= n) {
+            lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(lbl, 10, 40 + row * LIST_LINE_H);
+        lv_label_set_text(lbl, optionModal.options[i].c_str());
+        if (i == optionModal.selected) {
+            lv_obj_set_style_bg_color(lbl, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(lbl, LV_OPA_COVER, 0);
+            lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        } else {
+            lv_obj_set_style_bg_opa(lbl, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+        }
+    }
+    if (optionModal.page) lv_obj_invalidate(optionModal.page);
+}
+
+void openOptionModal(ModalAction action) {
+    closeOptionModal();
+    optionModal.action = action;
+    switch (action) {
+    case MODAL_SHUTDOWN:
+        optionModal.title = "关机时间";
+        for (int i = 0; i < SHUTDOWN_OPTION_COUNT; i++) optionModal.options.push_back(SHUTDOWN_OPTION_NAMES[i]);
+        optionModal.selected = settingsShutdownOptionIdx;
+        break;
+    case MODAL_LOCK:
+        optionModal.title = "锁屏时间";
+        for (int i = 0; i < LOCK_OPTION_COUNT; i++) optionModal.options.push_back(LOCK_OPTION_NAMES[i]);
+        optionModal.selected = settingsLockOptionIdx;
+        break;
+    case MODAL_FONT_SIZE:
+        optionModal.title = "字号选择";
+        for (uint8_t s : availableFontSizes) optionModal.options.push_back(String(s) + "px");
+        for (int i = 0; i < (int)availableFontSizes.size(); i++) {
+            if (availableFontSizes[i] == settingsFontSize) { optionModal.selected = i; break; }
+        }
+        break;
+    case MODAL_LAYOUT_OPT:
+        optionModal.title = "排版优化";
+        optionModal.options.push_back("开");
+        optionModal.options.push_back("关");
+        optionModal.selected = settingsLayoutOptimize ? 0 : 1;
+        break;
+    case MODAL_ALARM_ENABLE:
+        optionModal.title = "闹钟开关";
+        optionModal.options.push_back("开");
+        optionModal.options.push_back("关");
+        optionModal.selected = alarmEnabled ? 0 : 1;
+        break;
+    case MODAL_ALARM_HOUR:
+        optionModal.title = "闹钟小时";
+        for (int h = 0; h < 24; h++) {
+            char b[8]; snprintf(b, sizeof(b), "%02d", h);
+            optionModal.options.push_back(b);
+        }
+        optionModal.selected = alarmHour;
+        break;
+    case MODAL_ALARM_MINUTE:
+        optionModal.title = "闹钟分钟";
+        for (int m = 0; m < 60; m++) {
+            char b[8]; snprintf(b, sizeof(b), "%02d", m);
+            optionModal.options.push_back(b);
+        }
+        optionModal.selected = alarmMinute;
+        break;
+    case MODAL_MUSIC_MODE:
+        optionModal.title = "播放模式";
+        optionModal.options.push_back("顺序播放");
+        optionModal.options.push_back("单曲循环");
+        optionModal.options.push_back("随机播放");
+        optionModal.selected = (int)musicPlayer.getPlayMode();
+        break;
+    case MODAL_MUSIC_VOLUME:
+        optionModal.title = "音量";
+        for (int v = VOLUME_MIN; v <= VOLUME_MAX; v += VOLUME_STEP) {
+            optionModal.options.push_back(String(v));
+        }
+        optionModal.selected = musicPlayer.getVolume() / VOLUME_STEP;
+        break;
+    default:
+        return;
+    }
+    if (optionModal.options.empty()) return;
+    if (optionModal.selected < 0 || optionModal.selected >= (int)optionModal.options.size()) {
+        optionModal.selected = 0;
+    }
+
+    optionModal.active = true;
+    optionModal.page = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(optionModal.page, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_style_bg_color(optionModal.page, lv_color_white(), 0);
+    lv_obj_set_style_border_width(optionModal.page, 0, 0);
+    lv_obj_set_style_radius(optionModal.page, 0, 0);
+    lv_obj_set_style_pad_all(optionModal.page, 0, 0);
+
+    lv_obj_t* title = lv_label_create(optionModal.page);
+    lv_obj_set_style_text_font(title, &APP_FONT, 0);
+    lv_obj_set_style_text_color(title, lv_color_black(), 0);
+    lv_label_set_text(title, optionModal.title);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+
+    lv_obj_t* sep = lv_obj_create(optionModal.page);
+    lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
+    lv_obj_set_style_bg_color(sep, lv_color_black(), 0);
+    lv_obj_set_style_border_width(sep, 0, 0);
+    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
+
+    int visible = modalVisibleRows();
+    optionModal.labels.resize(optionModal.options.size(), nullptr);
+    for (int i = 0; i < (int)optionModal.options.size(); i++) {
+        lv_obj_t* lbl = lv_label_create(optionModal.page);
+        lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+        lv_obj_set_size(lbl, SEPARATOR_W, LIST_LINE_H);
+        optionModal.labels[i] = lbl;
+    }
+    lv_obj_t* hint = lv_label_create(optionModal.page);
+    lv_obj_set_style_text_font(hint, &APP_FONT, 0);
+    lv_obj_set_style_text_color(hint, lv_color_black(), 0);
+    lv_label_set_text(hint, "短按选 长按定");
+    lv_obj_set_pos(hint, 10, 40 + visible * LIST_LINE_H);
+    lv_obj_set_size(hint, SEPARATOR_W, LIST_LINE_H);
+
+    updateOptionModal();
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
+}
+
+void moveOptionModal(int delta) {
+    if (!optionModal.active) return;
+    int n = (int)optionModal.options.size();
+    if (n <= 1) return;
+    optionModal.selected = (optionModal.selected + delta + n) % n;
+    updateOptionModal();
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
+}
+
+void confirmOptionModal() {
+    if (!optionModal.active) return;
+    ModalAction action = optionModal.action;
+    int sel = optionModal.selected;
+    closeOptionModal();
+
+    switch (action) {
+    case MODAL_SHUTDOWN:
+        settingsShutdownOptionIdx = sel;
+        settingsAutoShutdownMs = SHUTDOWN_OPTIONS[sel];
+        saveSettings();
+        updateSettingsDisplay();
+        break;
+    case MODAL_LOCK:
+        settingsLockOptionIdx = sel;
+        settingsAutoLockMs = LOCK_OPTIONS[sel];
+        saveSettings();
+        updateSettingsDisplay();
+        break;
+    case MODAL_FONT_SIZE:
+        if (sel >= 0 && sel < (int)availableFontSizes.size()) {
+            applyFontSize(availableFontSizes[sel]);
+            updateSettingsDisplay();
+        }
+        break;
+    case MODAL_LAYOUT_OPT:
+        applyLayoutOptimize(sel == 0);
+        updateSettingsDisplay();
+        break;
+    case MODAL_ALARM_ENABLE:
+        alarmEnabled = (sel == 0);
+        saveAlarm();
+        updateAlarmDisplay();
+        break;
+    case MODAL_ALARM_HOUR:
+        alarmHour = sel;
+        saveAlarm();
+        updateAlarmDisplay();
+        break;
+    case MODAL_ALARM_MINUTE:
+        alarmMinute = sel;
+        saveAlarm();
+        updateAlarmDisplay();
+        break;
+    case MODAL_MUSIC_MODE:
+        musicPlayer.setPlayMode((PlayMode)sel);
+        saveMusicCache();
+        updateMusicSettingsText();
+        break;
+    case MODAL_MUSIC_VOLUME:
+        musicPlayer.setVolume((uint8_t)(sel * VOLUME_STEP));
+        saveMusicCache();
+        updateMusicSettingsText();
+        break;
+    default:
+        break;
+    }
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
+}
+
+void cancelOptionModal() {
+    if (!optionModal.active) return;
+    closeOptionModal();
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
 }
 
 void createMainPage() {
@@ -1040,10 +1368,11 @@ void createBookshelfPage() {
 }
 
 std::vector<lv_obj_t*> lineLabels;
+std::vector<lv_obj_t*> lineLabels2;
 
 void createReaderPage() {
-    Serial.printf("[BOOK] createReaderPage: enter\n");
     lineLabels.clear();
+    lineLabels2.clear();
 
     if (readerPage) {
         lv_obj_clean(readerPage);
@@ -1057,10 +1386,9 @@ void createReaderPage() {
     int nLines = reader.getPageLines();
     int fontLH = reader.getFontLineHeight();
     int labelW = SCREEN_WIDTH - LEFT_MARGIN - RIGHT_MARGIN;
-    Serial.printf("[BOOK] createReaderPage: nLines=%d fontLH=%d labelW=%d\n",
-                  nLines, fontLH, labelW);
 
     lineLabels.resize(nLines, NULL);
+    lineLabels2.resize(nLines, NULL);
     for (int i = 0; i < nLines; i++) {
         lineLabels[i] = lv_label_create(readerPage);
         lv_obj_set_style_text_font(lineLabels[i], &APP_FONT, 0);
@@ -1070,8 +1398,15 @@ void createReaderPage() {
         // CLIP 仅作为控件显示边界，不参与内容裁剪决策
         lv_label_set_long_mode(lineLabels[i], LV_LABEL_LONG_CLIP);
         lv_obj_set_pos(lineLabels[i], LEFT_MARGIN, TOP_MARGIN + i * fontLH);
+
+        lineLabels2[i] = lv_label_create(readerPage);
+        lv_obj_set_style_text_font(lineLabels2[i], &APP_FONT, 0);
+        lv_obj_set_style_text_color(lineLabels2[i], lv_color_black(), 0);
+        lv_obj_set_size(lineLabels2[i], labelW, fontLH);
+        lv_label_set_long_mode(lineLabels2[i], LV_LABEL_LONG_CLIP);
+        lv_obj_add_flag(lineLabels2[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(lineLabels2[i], LEFT_MARGIN, TOP_MARGIN + i * fontLH);
     }
-    Serial.printf("[BOOK] createReaderPage: done\n");
 }
 
 // 使用 CachedPage 数据显示阅读页（逐行实测两端对齐）
@@ -1080,16 +1415,19 @@ void displayReaderPage(const CachedPage& page) {
     int nLines = (int)lineLabels.size();
     int lineStart = 0;
     int totalLen = page.text.length();
-    Serial.printf("[BOOK] displayReaderPage: nLines=%d totalLen=%d lineCount=%u\n",
-                  nLines, totalLen, page.lineCount);
 
     for (int i = 0; i < nLines; i++) {
         if (!lineLabels[i]) continue;
         if (i >= page.lineCount || i >= (int)page.lineLetterSpace.size()) {
             lv_obj_add_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
+            if (i < (int)lineLabels2.size() && lineLabels2[i])
+                lv_obj_add_flag(lineLabels2[i], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
         lv_obj_clear_flag(lineLabels[i], LV_OBJ_FLAG_HIDDEN);
+        if (i < (int)lineLabels2.size() && lineLabels2[i]) {
+            lv_obj_add_flag(lineLabels2[i], LV_OBJ_FLAG_HIDDEN);
+        }
 
         int nl = page.text.indexOf('\n', lineStart);
         String lineText;
@@ -1103,10 +1441,38 @@ void displayReaderPage(const CachedPage& page) {
             lineText = "";
         }
 
-        lv_label_set_text(lineLabels[i], lineText.c_str());
-        lv_obj_set_style_text_letter_space(lineLabels[i], page.lineLetterSpace[i], 0);
+        int16_t ls = page.lineLetterSpace[i];
+        uint8_t extraDots = (i < (int)page.lineExtraDots.size()) ? page.lineExtraDots[i] : 0;
+        if (extraDots > 0 && i < (int)lineLabels2.size() && lineLabels2[i]) {
+            // 精确两端对齐：前 extraDots 个字符间隙 +1px，其余用均匀字距
+            int split = 0, chars = 0;
+            int len = (int)lineText.length();
+            while (split < len && chars < extraDots) {
+                uint8_t b = (uint8_t)lineText[split];
+                int cl = (b < 0x80) ? 1 : ((b & 0xE0) == 0xC0 ? 2 : ((b & 0xF0) == 0xE0 ? 3 : 4));
+                if (split + cl > len) cl = 1;
+                split += cl;
+                chars++;
+            }
+            String part1 = lineText.substring(0, split);
+            String part2 = lineText.substring(split);
+            // lv_draw_label 绘制后仍会步进一个字距，故第二段起点需补回该步进
+            int w1 = lv_txt_get_width(part1.c_str(), part1.length(), &APP_FONT,
+                                      (lv_coord_t)(ls + 1), LV_TEXT_FLAG_NONE) + (ls + 1);
+            int y = TOP_MARGIN + i * reader.getFontLineHeight();
+            lv_label_set_text(lineLabels[i], part1.c_str());
+            lv_obj_set_style_text_letter_space(lineLabels[i], (lv_coord_t)(ls + 1), 0);
+            lv_obj_set_pos(lineLabels[i], LEFT_MARGIN, y);
+            lv_label_set_text(lineLabels2[i], part2.c_str());
+            lv_obj_set_style_text_letter_space(lineLabels2[i], (lv_coord_t)ls, 0);
+            lv_obj_set_pos(lineLabels2[i], LEFT_MARGIN + w1, y);
+            lv_obj_clear_flag(lineLabels2[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_label_set_text(lineLabels[i], lineText.c_str());
+            lv_obj_set_style_text_letter_space(lineLabels[i], (lv_coord_t)ls, 0);
+            lv_obj_set_pos(lineLabels[i], LEFT_MARGIN, TOP_MARGIN + i * reader.getFontLineHeight());
+        }
     }
-    Serial.printf("[BOOK] displayReaderPage: done\n");
 }
 
 void createMenuPage() {
@@ -1784,6 +2150,21 @@ void handleFileUpload() {
         } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
             if (!SD_MMC.exists("/music")) SD_MMC.mkdir("/music");
             uploadFile = SD_MMC.open(uniqueFilePath("/music", filename, ""), FILE_WRITE);
+        } else if (lowerName.endsWith(".sfnt")) {
+            // 外挂字体：严格约定 siyuan_hei_<12..32>.sfnt，同名覆盖更新
+            String fn = String(upload.filename);
+            int slash = fn.lastIndexOf('/');
+            if (slash >= 0) fn = fn.substring(slash + 1);
+            if (!fn.startsWith("siyuan_hei_") || !fn.endsWith(".sfnt")) { uploadResetBuf(); return; }
+            String num = fn.substring(11, fn.length() - 5);
+            int sz = num.toInt();
+            if (sz < SDFont::MIN_SIZE || sz > SDFont::MAX_SIZE || num != String(sz)) {
+                uploadResetBuf(); return;
+            }
+            if (!SD_MMC.exists("/fonts")) SD_MMC.mkdir("/fonts");
+            String dest = "/fonts/" + fn;
+            if (SD_MMC.exists(dest)) SD_MMC.remove(dest);
+            uploadFile = SD_MMC.open(dest, FILE_WRITE);
         } else {
             uploadResetBuf();
             return;
@@ -1805,6 +2186,8 @@ void handleFileUpload() {
                 hasScreenSaver = true;
             } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
                 musicPlayer.scanFolder("/music");
+            } else if (endLower.endsWith(".sfnt")) {
+                SDFont::scanAvailableSizes(availableFontSizes);
             }
         }
         // WebServer 库在 UPLOAD_FILE_END 之后自动调用 handleUploadReply 发送响应

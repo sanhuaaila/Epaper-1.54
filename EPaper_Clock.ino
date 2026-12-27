@@ -176,7 +176,7 @@ Reader reader;
 lv_obj_t *readerPage = NULL;
 // contentLabel 已由 lineLabels[7] 替代（逐行标签支持两端对齐）
 
-LV_FONT_DECLARE(siyuan_hei_17);
+#include "SDFont.h"
 
 bool sdMounted = false;
 unsigned long lastActivityTime = 0;
@@ -410,7 +410,10 @@ static void checkAlarmFire() {
         audioInitialized = false;
         if (!sdMounted) {
             sdMounted = mountSDCard();
-            if (sdMounted) scanBookshelf();
+            if (sdMounted) {
+                SDFont::instance().load(settingsFontSize);
+                scanBookshelf();
+            }
         }
     }
 
@@ -488,36 +491,28 @@ void setup() {
     lvgl_port_init();
     delay(500);
 
+    // 先挂载 SD 并加载外挂字体，之后所有 UI 均使用 &APP_FONT
+    sdMounted = mountSDCard();
+    if (sdMounted) {
+        if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
+        loadWiFiConfig();
+        loadSettings();   // 内含 SDFont::scanAvailableSizes 与 SDFont::instance().load
+        loadAlarm();
+        scanBookshelf();
+        hasScreenSaver = SD_MMC.exists("/screensaver.raw");
+    } else {
+        hasScreenSaver = false;
+    }
+
     lv_obj_t *scr = lv_scr_act();
     lv_obj_clean(scr);
     lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
     lv_obj_t *label = lv_label_create(scr);
     lv_obj_set_style_text_font(label, &APP_FONT, 0);
-    lv_label_set_text(label, "启动中...");
+    lv_label_set_text(label, SDFont::instance().isLoaded() ? "启动中..." : "Booting: font missing");
     lv_obj_center(label);
     lv_refr_now(NULL);
-    lvgl_port_force_full_refresh();  // 启动时强制刷新
-
-    sdMounted = mountSDCard();
-    if (sdMounted) {
-        scanBookshelf();
-    }
-
-    if (sdMounted) {
-        // 创建缓存根目录（如果不存在）
-        if (!SD_MMC.exists("/cache")) {
-            SD_MMC.mkdir("/cache");
-        }
-        hasScreenSaver = SD_MMC.exists("/screensaver.raw");
-        // 加载 WiFi 配置（不在此处连接，进入传输模式时再连接）
-        loadWiFiConfig();
-        // 加载系统设置（关机时间/锁屏时间）
-        loadSettings();
-        // 加载闹钟配置
-        loadAlarm();
-    } else {
-        hasScreenSaver = false;
-    }
+    lvgl_port_force_full_refresh();
 
     // 音频电源和 Codec 延迟到首次进入音乐界面时初始化（避免电池供电时电流冲击）
     if (sdMounted) {
@@ -804,7 +799,10 @@ static void handlePwrShortPress() {
         }
         if (!sdMounted) {
             sdMounted = mountSDCard();
-            if (sdMounted) scanBookshelf();
+            if (sdMounted) {
+                SDFont::instance().load(settingsFontSize);
+                scanBookshelf();
+            }
         }
         createMainPage();
         lv_scr_load(mainPage);
@@ -971,21 +969,19 @@ static void handlePwrLongPress() {
         }
         break;
     case STATE_SETTINGS:
-        // PWR 长按：确认
+        // PWR 长按：开关/选项类打开弹窗，动作类直接执行
         if (settingsSelectedIndex == 0) {
-            // 关机时间：循环到下一个选项
-            cycleShutdownOption();
-            saveSettings();
-            updateSettingsDisplay();
+            openOptionModal(MODAL_SHUTDOWN);
         } else if (settingsSelectedIndex == 1) {
-            // 锁屏时间：循环到下一个选项
-            cycleLockOption();
-            saveSettings();
-            updateSettingsDisplay();
+            openOptionModal(MODAL_LOCK);
         } else if (settingsSelectedIndex == 2) {
+            openOptionModal(MODAL_FONT_SIZE);
+        } else if (settingsSelectedIndex == 3) {
+            openOptionModal(MODAL_LAYOUT_OPT);
+        } else if (settingsSelectedIndex == 4) {
             // 同步时间：主动触发 NTP 同步（显示结果）
             syncTimeFromNTP(true);
-        } else if (settingsSelectedIndex == 3) {
+        } else if (settingsSelectedIndex == 5) {
             // WiFi传输：已配网→连接WiFi进入传输页面，未配网→提示去配网
             if (wifiConfigLoaded) {
                 setPowerMode(true);
@@ -1077,7 +1073,7 @@ static void handlePwrLongPress() {
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
             }
-        } else if (settingsSelectedIndex == 4) {
+        } else if (settingsSelectedIndex == 6) {
             // 闹钟 → 进入闹钟设置页面
             currentState = STATE_ALARM;
             alarmSelectedIndex = 0;
@@ -1086,19 +1082,10 @@ static void handlePwrLongPress() {
         }
         break;
     case STATE_ALARM:
-        // PWR 长按：确认
-        if (alarmSelectedIndex == 0) {
-            // 开关：切换开/关
-            alarmEnabled = !alarmEnabled;
-        } else if (alarmSelectedIndex == 1) {
-            // 时：循环 0-23
-            alarmHour = (alarmHour + 1) % 24;
-        } else if (alarmSelectedIndex == 2) {
-            // 分：循环 0-59
-            alarmMinute = (alarmMinute + 1) % 60;
-        }
-        saveAlarm();
-        updateAlarmDisplay();
+        // PWR 长按：开关/数值类打开弹窗
+        if (alarmSelectedIndex == 0) openOptionModal(MODAL_ALARM_ENABLE);
+        else if (alarmSelectedIndex == 1) openOptionModal(MODAL_ALARM_HOUR);
+        else if (alarmSelectedIndex == 2) openOptionModal(MODAL_ALARM_MINUTE);
         break;
     case STATE_MUSIC_MAIN:
         // PWR 长按：进入选中的选项
@@ -1133,21 +1120,11 @@ static void handlePwrLongPress() {
         lv_scr_load(musicSettingsPage);
         break;
     case STATE_MUSIC_SETTINGS:
-        // PWR 长按：确认（音量特殊处理：不重建页面，只更新文字）
+        // PWR 长按：模式/音量打开弹窗，导航项直接执行
         if (musicSettingsFocus == 0) {
-            // 切换播放模式
-            PlayMode mode = musicPlayer.getPlayMode();
-            mode = (PlayMode)((mode + 1) % 3);
-            musicPlayer.setPlayMode(mode);
-            saveMusicCache();
-            updateMusicSettingsText();
+            openOptionModal(MODAL_MUSIC_MODE);
         } else if (musicSettingsFocus == 1) {
-            // 音量 +VOLUME_STEP（不重建页面，光标不跳走）
-            uint8_t vol = musicPlayer.getVolume();
-            if (vol <= VOLUME_MAX - VOLUME_STEP) vol += VOLUME_STEP; else vol = VOLUME_MAX;
-            musicPlayer.setVolume(vol);
-            saveMusicCache();
-            updateMusicSettingsText();
+            openOptionModal(MODAL_MUSIC_VOLUME);
         } else if (musicSettingsFocus == 2) {
             // 返回播放器
             currentState = STATE_MUSIC_PLAY;
@@ -1491,24 +1468,11 @@ static void handleBootLongPress() {
         lv_scr_load(selectPage);
         break;
     case STATE_ALARM:
-        // BOOT 长按：选中"时/分"时向上递减数字，选中"开关"时返回设置页
-        if (alarmSelectedIndex == 0) {
-            // 开关：返回设置页
-            currentState = STATE_SETTINGS;
-            settingsSelectedIndex = 0;
-            createSettingsPage();
-            lv_scr_load(settingsPage);
-        } else if (alarmSelectedIndex == 1) {
-            // 时：递减（循环 0-23）
-            alarmHour = (alarmHour + 23) % 24;
-            saveAlarm();
-            updateAlarmDisplay();
-        } else {
-            // 分：递减（循环 0-59）
-            alarmMinute = (alarmMinute + 59) % 60;
-            saveAlarm();
-            updateAlarmDisplay();
-        }
+        // BOOT 长按：返回设置页
+        currentState = STATE_SETTINGS;
+        settingsSelectedIndex = 6;
+        createSettingsPage();
+        lv_scr_load(settingsPage);
         break;
     case STATE_PROVISIONING:
         // BOOT 长按：退出配网模式，返回设置页
@@ -1555,22 +1519,13 @@ static void handleBootLongPress() {
         updateMusicPlayPage();
         break;
     case STATE_MUSIC_SETTINGS:
-        if (musicSettingsFocus == 1) {
-            // BOOT 长按：音量 -VOLUME_STEP（不重建页面）
-            uint8_t vol = musicPlayer.getVolume();
-            if (vol >= VOLUME_MIN + VOLUME_STEP) vol -= VOLUME_STEP; else vol = VOLUME_MIN;
-            musicPlayer.setVolume(vol);
-            saveMusicCache();
-            updateMusicSettingsText();
-        } else {
-            // BOOT 长按：返回音乐列表
-            musicPlayer.stop();
-            setPowerMode(false);
-            saveMusicCache();
-            currentState = STATE_MUSIC_LIST;
-            createMusicListPage();
-            lv_scr_load(musicListPage);
-        }
+        // BOOT 长按：返回音乐列表（选项调整统一在弹窗内完成）
+        musicPlayer.stop();
+        setPowerMode(false);
+        saveMusicCache();
+        currentState = STATE_MUSIC_LIST;
+        createMusicListPage();
+        lv_scr_load(musicListPage);
         break;
     case STATE_HELP:
         currentState = STATE_MAIN;
@@ -1617,6 +1572,15 @@ void processKeyEvents() {
     if (!pwrClick && !pwrLong && !pwrDbl && !bootClick && !bootLong && !bootDbl) return;
 
     lastActivityTime = millis();
+
+    // 选项弹窗优先接管：短按上下选择，长按 PWR 确定，长按 BOOT 取消
+    if (optionModal.active) {
+        if (pwrLong) confirmOptionModal();
+        else if (bootLong) cancelOptionModal();
+        else if (pwrClick && !pwrDbl) moveOptionModal(+1);
+        else if (bootClick && !bootDbl) moveOptionModal(-1);
+        return;
+    }
 
     // 优先级：双击 > 长按 > 单击（双击会抑制同键的长按和单击）
     if (pwrDbl)    handlePwrDoubleClick();

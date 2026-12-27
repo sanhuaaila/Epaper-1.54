@@ -74,6 +74,11 @@ input[type="file"]::file-selector-button:focus{outline:none!important;box-shadow
     <input type="file" id="fi" accept=".txt,.TXT">
     <div style="margin-top:10px"><button class="btn" id="ub" disabled>⬆️ 上传</button></div>
     <div id="upb" style="display:none;margin:10px 0"><div class="progress"><div class="bar" id="ubar">0%</div></div></div>
+    <div style="margin-top:16px;border-top:1px solid #eee;padding-top:12px">
+      <p style="font-size:.82rem;color:#6c757d;margin-bottom:8px">外挂字体（siyuan_hei_14.sfnt 等，12–32px），上传后在「设置 → 字号」中切换</p>
+      <input type="file" id="ffi" accept=".sfnt,.SFNT">
+      <div style="margin-top:10px"><button class="btn" id="fub" disabled>⬆️ 上传字体</button></div>
+    </div>
   </div>
 
   <div id="p1" style="display:none">
@@ -138,9 +143,9 @@ function updateSDStatus(mounted){
     if(afi2)afi2.disabled=false;
   }else{
     warn.classList.add('show');
-    fi.disabled=true;ifi.disabled=true;mfi.disabled=true;
+    fi.disabled=true;ifi.disabled=true;mfi.disabled=true;ffi.disabled=true;
     if(afi2)afi2.disabled=true;
-    ub.disabled=true;iub.disabled=true;mub.disabled=true;
+    ub.disabled=true;iub.disabled=true;mub.disabled=true;fub.disabled=true;
     if(aub2)aub2.disabled=true;
   }
 }
@@ -162,6 +167,22 @@ ub.onclick=async()=>{
     await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
     lg('✅ 上传完成，设备端正在后台处理编码检测与章节索引');pb.style.display='none';ub.disabled=false
   }catch(e){lg('❌ '+(e&&e.message?e.message:e),true);pb.style.display='none';ub.disabled=false}
+}
+
+const ffi=document.getElementById('ffi'),fub=document.getElementById('fub');
+ffi.onchange=()=>{fub.disabled=!ffi.files[0]};
+fub.onclick=async()=>{
+  const file=ffi.files[0];
+  if(!file)return;
+  fub.disabled=true;
+  lg('🔤 上传外挂字体: '+file.name+' ('+file.size+' 字节)');
+  try{
+    const fd=new FormData();fd.append('file',file);
+    const x=new XMLHttpRequest();x.open('POST','/upload');
+    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
+    lg('✅ 字体上传完成，可在「设置 → 字号」中选择新字号')
+  }catch(e){lg('❌ 字体上传: '+(e&&e.message?e.message:e),true)}
+  fub.disabled=false
 }
 
 const ifi=document.getElementById('ifi'),iub=document.getElementById('iub'),cv=document.getElementById('cv');

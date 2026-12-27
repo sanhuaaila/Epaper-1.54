@@ -17,12 +17,14 @@
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 
-// UI 字体：所有 UI 代码统一通过 APP_FONT 引用字体，更换字体只需修改此处
-// 当前: 思源黑体 17px / bpp1（由 SiYuanHeiTi OTF 经 lv_font_conv 生成）
-// line_height=31, base_line=9, bpp=1
-// 生成命令见 tools/gen_font.py
-extern const lv_font_t siyuan_hei_17;
-#define APP_FONT  siyuan_hei_17
+// UI 字体：运行时从 SD 卡 /fonts/siyuan_hei_<size>.sfnt 加载（不编译进固件）
+// 所有 UI 代码统一通过 APP_FONT 引用；切换字号只需 SDFont::instance().load(size)
+// 字体生成命令见 tools/gen_sd_font.py；LVGL 仅保留最小 ASCII 默认字体用于启动前提示
+const lv_font_t* appFont();
+#define APP_FONT  (*appFont())
+
+// 默认字号（可在设置页切换，实际可选字号由 /fonts 目录扫描得到）
+#define DEFAULT_FONT_SIZE  17
 
 // ========== 列表 / 分页布局参数 ==========
 // 列表行高：从字体 line_height 派生，换字体自动适配

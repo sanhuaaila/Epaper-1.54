@@ -1,6 +1,6 @@
 # EPaper Clock — 墨水屏电子书阅读器
 
-基于 ESP32-S3 + 墨水屏的便携式电子书阅读器。阅读引擎采用 **LVGL 真实字体逐字实测分页**，保证内容 **不裁剪、不丢失、不溢出、页间完整连续**；配合 **O(1) 有界 I/O** 与定长章节索引，打开、翻页、跳章耗时与文件大小无关，恒定毫秒级。手机传书仅发送原始文件，编码检测与转码全部在设备端后台流式完成。**全部第三方库已离线内置，下载即编译，无需再安装任何库。**
+基于 ESP32-S3 + 墨水屏的便携式电子书阅读器。阅读引擎采用 **LVGL 真实字体逐字实测分页**，保证内容 **不裁剪、不丢失、不溢出、页间完整连续**，并实现标点避头尾与精确两端对齐；配合 **O(1) 有界流式 I/O** 与定长章节索引，打开、翻页、跳章耗时与文件大小无关，恒定毫秒级。**中文字体不再编译进固件，而是以 `.sfnt` 外挂文件存放于 SD 卡**，仅常驻区间表与度量表，字形位图按需读取，支持 12–32px 字号自由切换。手机传书仅发送原始文件，编码检测与转码全部在设备端后台流式完成。**全部第三方库已离线内置，下载即编译，无需再安装任何库。**
 
 ---
 
@@ -44,10 +44,11 @@
 
 | 功能 | 说明 |
 |------|------|
-| 📖 电子书阅读 | TXT 文件，22 种章节格式识别；LVGL 真实字体逐字实测分页，禁则挤压、段落缩进、两端对齐，零预测估算 |
-| ⚡ O(1) 毫秒级引擎 | 单页缓存 + 512B 有界流式读缓冲 + 定长章节索引（80B/条），打开/翻页/跳章耗时与文件大小无关 |
+| 📖 电子书阅读 | TXT 文件，22 种章节格式识别；LVGL 真实字体逐字实测分页，标点避头尾、精确两端对齐、段落缩进，零预测估算，排版优化可开关 |
+| 🔤 SD 卡外挂字体 | 字体以 `.sfnt` 存放于 SD 卡 `/fonts/`，12–32px 字号实时切换；仅一份字号常驻 PSRAM，字形位图经 16 槽 × 128B 环形缓冲按需读取；Flash 占用从 95% 降至 49% |
+| ⚡ O(1) 毫秒级引擎 | 单页缓存 + 256B 有界流式读缓冲 + 定长章节索引（80B/条），打开/翻页/跳章耗时与文件大小无关 |
 | 🔖 书签 | 每本书最多 50 条书签，FIFO 淘汰，支持文本预览 |
-| 📡 WiFi 传书 | 手机/电脑浏览器上传**原始文件**；ESP32 侧后台流式检测并转码 UTF-8/BOM/UTF-16/GBK/GB18030/Big5 |
+| 📡 WiFi 传书 | 手机/电脑浏览器上传**原始文件**或 `.sfnt` 外挂字体；ESP32 侧后台流式检测并转码 UTF-8/BOM/UTF-16/GBK/GB18030/Big5 |
 | 🎵 音乐播放 | MP3 (minimp3 解码) + WAV (PCM)，顺序/单曲循环/随机三种模式 |
 | ⏰ 闹钟 | 独立音频文件，锁屏期间仍可触发，任意按键关闭 |
 | ⚡ 电源管理 | 动态调频 (80/240MHz)，三级休眠，自动锁屏/关机 |
@@ -115,17 +116,20 @@ EPaper_Clock/
 ├── lvgl_port.h / .cpp        # LVGL 移植层、显示缓冲区
 ├── audio_bsp.h / .c          # ES8311 音频 Codec 初始化
 ├── i2c_bsp.h / .c            # I2C 总线初始化
-├── lv_conf.h                 # LVGL 8.4 配置（1-bit 色深、PSRAM 分配器）
-├── user_config.h             # UI 布局、字体、阈值等软件配置
+├── SDFont.h / .cpp           # SD 卡外挂字体加载器（.sfnt v1 + LVGL 字体回调 + 恒定位图缓冲）
+├── lv_conf.h                 # LVGL 8.4 配置（1-bit 色深、PSRAM 分配器、仅最小 ASCII 内置字体）
+├── user_config.h             # UI 布局、阈值等软件配置（字体运行时由 appFont() 提供）
 ├── pins_config.h             # GPIO、外设、屏幕尺寸等硬件配置
-├── siyuan_hei_17.c           # 思源黑体 17px 位图字体（1bpp）
+├── sd_fonts/                 # SD 卡外挂字体文件（拷贝 /fonts/ 下，14/17/20/24px）
+│   └── siyuan_hei_<size>.sfnt
 ├── provisioning_html.h       # WiFi 配网 Web 页面
-├── upload_html.h             # WiFi 传书 Web 页面（零预处理，原文件直传）
+├── upload_html.h             # WiFi 传书 / 外挂字体上传 Web 页面（零预处理，原文件直传）
 ├── lib/
 │   ├── lvgl/                 # LVGL 8.4.0（离线内置，无需库管理器安装）
 │   └── ArduinoJson/          # ArduinoJson 7.4.3（离线内置）
 ├── tools/
-│   └── gen_font.py           # 字体生成脚本（OTF → LVGL 字体 C 文件）
+│   ├── gen_sd_font.py        # 外挂 .sfnt 字体生成（从原 C 字库或 TTF/OTF/TTC 生成多字号）
+│   └── gen_font.py           # 旧版 LVGL C 字库生成脚本（仅作参考）
 └── src/
     ├── minimp3.h             # MP3 解码器（Public Domain）
     ├── codec_board/          # Espressif Codec 板级配置
@@ -141,7 +145,7 @@ EPaper_Clock/
 | minimp3 | CC0 (Public Domain) | 内置 `src/minimp3.h` |
 | esp_codec_dev | Apache 2.0 | 内置 `src/esp_codec_dev/` |
 | codec_board | Espressif Modified MIT | 内置 `src/codec_board/` |
-| 思源黑体 (Source Han Sans) | SIL OFL 1.1 | 内置 `siyuan_hei_17.c` |
+| 思源黑体 (Source Han Sans) | SIL OFL 1.1 | SD 卡外挂 `sd_fonts/*.sfnt`（不编译进固件） |
 | ESP32 Arduino Core 3.x | LGPL | 仅需安装开发板支持（非项目库） |
 
 ---
@@ -161,12 +165,13 @@ EPaper_Clock/
 | 菜单 | 下一项 | 确认 | — |
 | 章节分组/选择 | 向下切换 | 进入/跳转 | — |
 | 书签管理 | 切换书签 | 跳转到书签 | — |
-| 设置 | 向下切换 | 确认/调节 | — |
-| 闹钟设置 | 切换项 | 调节数值 | — |
+| 设置 | 向下切换 | 打开选项弹窗 | — |
+| 选项弹窗 | 向下选择 | 确认所选 | — |
+| 闹钟设置 | 切换项 | 打开选项弹窗 | — |
 | 闹钟响铃 | 关闭回主页 | 关闭回主页 | — |
 | 音乐列表 | 切换曲目 | 播放选中 | — |
 | 播放器 | 暂停/播放 | 设置 | — |
-| 音乐设置 | 切换焦点 | 确认 | — |
+| 音乐设置 | 切换焦点 | 打开选项弹窗 | — |
 | 锁屏 | 唤醒回主页 | — | — |
 
 ### BOOT 键
@@ -181,10 +186,17 @@ EPaper_Clock/
 | 章节分组/选择 | 向上切换 | 返回上一级 |
 | 书签管理 | 切换书签 | 双击删除书签 |
 | 设置 | 向上切换 | 返回功能选择 |
-| 闹钟设置 | 切换项 | 数值递减/返回 |
+| 选项弹窗 | 向上选择 | 取消并返回 |
+| 闹钟设置 | 切换项 | 返回设置 |
 | 播放器 | 下一曲 | 上一曲 |
-| 音乐设置 | 向上切换 | 音量减/返回 |
+| 音乐设置 | 向上切换 | 返回音乐列表 |
 | 配网/传输 | — | 退出回设置 |
+
+### 选项弹窗（开关 / 选项类统一交互）
+
+所有开关类、数值类与选择类设置均遵循同一套交互：**长按进入弹窗 → 弹窗内短按选择 → 长按 PWR 确定 / 长按 BOOT 取消**。字号（12–32px）、排版优化开关、闹钟开关与时分、音乐模式与音量均在此弹窗内完成，避免误触直接改动设置。
+
+设置页共 7 项：关机、锁屏、字号、排版优化、同步时间、WiFi 传输、闹钟。字号列表由扫描 `/fonts/siyuan_hei_<size>.sfnt` 自动得到；切换字号时卸载旧字号度量表、加载新字号并刷新全部 UI，同时保持当前阅读位置。
 
 ---
 
@@ -246,19 +258,20 @@ EPaper_Clock/
 
 | 机制 | 实现 |
 |------|------|
-| 逐字实测换行 | 对每个候选字符调用真实 LVGL `lv_txt_get_width()`，结合真实字库 `siyuan_hei_17.c` 逐字判定，保证行宽 ≤ 可视宽度 |
-| 段首缩进 / 段间空行 | 由源文件位置确定性推导，排版层统一注入，不依赖页内上下文 |
-| CJK 避头尾 | 采用**实测标点挤压**（二分搜索有符号负 `letter_space`），而非「拉回上一行」；行切分与页边界完全解耦 |
-| 两端对齐 | 二分搜索真实 `letter_space`，上界受限避免 LVGL `int16` 行宽回绕 |
+| 逐字实测换行 | 对每个候选字符调用真实 LVGL `lv_txt_get_width()`，结合 SD 卡外挂 `.sfnt` 字体逐字判定，保证行宽 ≤ 可视宽度 |
+| 段首缩进 / 段间空行 | 由源文件位置确定性推导，排版层统一注入，不依赖页内上下文；排版优化关闭时全部禁用 |
+| CJK 避头尾 | 三级实测策略：① 负 `letter_space` 标点挤压；② 行尾开括号/开引号携带；③ 挤压容量耗尽时将行尾标点串连同前一个正文字符整体回退到下一行，保证行首不出现禁则标点；超现实连续标点堆积时优先保证不溢出、不丢字 |
+| 精确两端对齐 | 真实测量行基础宽度后，将余量拆成 `(字符数-1) × 均匀字距 + 前 N 个间隙 +1px`，阅读页以双段 label 渲染，满行实测宽度精确等于版心宽度且绝不溢出；短行填充率 < 55% 不强拉 |
 | 确定性全局行网格 | 正向 `layoutLines()` 与反向 `fillPrevBatch()` 共用同一套行切分；反向翻页按全局行号 `(k-1) * pageLines` 锚定，保证 `prev → next` 回到完全相同的页边界 |
-| 零丢失保证 | 正向全本逐页拼接可 100% 字节还原正文；`LV_LABEL_LONG_CLIP` 仅作为控件显示边界，内容决策由实测排版保证不溢出 |
+| 零丢失保证 | 页结束偏移取「最后一个已输出行的起点」，行尾回退携带的已消费字节完整留给下一页；正向全本逐页拼接可 100% 字节还原正文；`LV_LABEL_LONG_CLIP` 仅作为控件显示边界 |
 
 ### O(1) 按需单页引擎
 
 已移除旧的整章序列化缓存模块，改为与文件大小无关的有界 I/O 模型：
 
-- 512B 流式有界 UTF-8 读缓冲 `Utf8Stream`，单页字节上界控制读取量
-- 单页缓存 + 反向批次窗口，打开/翻页/跳章均只读取当前页附近必要字节
+- 256B 流式有界 UTF-8 读缓冲 `Utf8Stream`，单页字节上界控制读取量
+- 单页缓存 + 有界前/后页缓存（反向批次 ≤ 8 页、反向扫描 ≤ 4096 行），打开/翻页/跳章均只读取当前页附近必要字节
+- SD 外挂字体仅一份字号常驻 PSRAM（区间表 8B/条 + 度量表 10B/条），字形位图通过 16 槽 × 128B 固定环形缓冲按需从 SD 读取
 - 定长章节索引（80B/条）由后台任务增量构建，独立文件句柄、8KB 分片让出 CPU、`esp_task_wdt_reset()` 喂狗、零 LVGL 调用
 - `ReaderCache.h/.cpp` 已删除，不再生成 `reader_cache.bin`
 
@@ -272,17 +285,19 @@ EPaper_Clock/
 
 ## 性能与真实测量验证
 
-测试套件与产品源码完全隔离（不在本仓库内），基于完整 LVGL 8.4 + 项目真实字库 `siyuan_hei_17.c` 构建；宿主侧开启 ASan + UBSan，目标机侧以 `xtensa-esp32s3-elf-g++` 交叉编译并在 Espressif QEMU `-M esp32s3`（Xtensa LX7）上运行，用 `rsr.ccount` 读取真实 CPU 周期按 240MHz 折算。
+测试套件与产品源码完全隔离（不在本仓库内），基于完整 LVGL 8.4 + SD 卡外挂 `.sfnt` 字体构建；宿主侧开启 ASan + UBSan，目标机侧以 `xtensa-esp32s3-elf-g++` 交叉编译并在 Espressif QEMU `-M esp32s3`（Xtensa LX7）上运行，用 `rsr.ccount` 读取真实 CPU 周期按 240MHz 折算。
 
 | 场景 | 结果 |
 |------|------|
 | 2.5MB / 300 章（真实识别 234 章）正向全本 | 21260 页、3666731B 字节 **100% 还原**，最大实测行宽 ≤ 190/190 |
 | 反向连续 40 页 vs 正向 | **40/40 一致**，回正 offset `8207 → 8207` |
-| 打开书籍 / 跳章 / 翻页 | open `1ms`（读 10328B）；跳章 avg `0.50ms`，翻页 avg `0.13ms`；单次最大读 1508B |
-| 27MB 大文件 | open 仍为 `1ms`（读 10328B）；跳章 30 次 avg `0.43ms` |
-| 7 种编码导入 + 分页 | UTF-8 / BOM / UTF-16LE / UTF-16BE / GBK / GB18030 / Big5 检测与转码逐字节一致，转换后分页 100% 还原 |
+| 打开书籍 / 跳章 / 翻页 | open `1ms`（读 9816B）；跳章 avg `0.22ms`，翻页 avg `0.07ms`；单次最大读 995B、平均 478B |
+| 27MB 大文件 | open 仍为 `1ms`（读 9816B）；跳章 30 次 avg `0.20ms`，最大读 996B |
+| 7 种编码导入 + 分页 | UTF-8 / BOM / UTF-16LE / UTF-16BE / GBK / GB18030 / Big5 检测与转码逐字节一致，转换后分页 100% 还原、实测行宽 190/190 |
 | 极小分片 / EOF 截断压力 | `READ_CHUNK=3B`、`WRITE_FLUSH=4B` 共 12 项全通过，无死循环、无内存错误 |
-| ESP32-S3 目标机（240MHz 周期折算） | 编码检测 avg `0.557ms`（max `1.458ms`）；20KB 流式导入 avg `4.008ms`（max `5.739ms`）；单页实测 avg `0.009ms`（max `0.035ms`） |
+| 多字号 / 排版优化专项 | 14 / 17 / 20 / 24px × 正常/极端语料 + 开关对照：字节 100% 还原、反向 0 不一致、正常语料避头尾 0 违例、精确两端对齐满行 190/190 |
+| ESP32-S3 目标机（240MHz 周期折算） | 903 页 + 7 编码 `failures=0`；检测 avg `0.436ms`；20KB 流式导入 avg `3.900ms`；单页实测 avg `0.012ms`（max `0.157ms`） |
+| 固件体积 | Flash `1568264B (49%)` / 3MB，DRAM `53552B (16%)` / 320KB（字体迁出后由 95% 降至 49%） |
 | 离线编译 | `unshare -n` 断网编译成功，无需下载任何库 |
 
 > **边界说明**：QEMU 精确模拟 Xtensa 指令与 FreeRTOS 调度，但不模拟物理 OPI PSRAM、SDMMC 卡与 240MHz PLL/Flash 等待态；物理量产的 PSRAM/SDMMC 吞吐仍需在真实 ESP32-S3 硬件上最终确认。
@@ -346,6 +361,12 @@ SD 卡根目录/
 │   └── .index         # 音乐索引文件（自动生成）
 ├── alarm.mp3          # 闹钟音频（可选）
 ├── screensaver.raw    # 屏保图片（可选，200×200 像素原始位图）
+├── fonts/             # SD 卡外挂字体（必需，至少放一个字号）
+│   ├── siyuan_hei_14.sfnt
+│   ├── siyuan_hei_17.sfnt
+│   ├── siyuan_hei_20.sfnt
+│   └── siyuan_hei_24.sfnt
+│   └── siyuan_hei_<12..32>.sfnt   # 可通过 WiFi 传书页上传任意支持字号
 ├── cache/             # 章节索引与阅读进度（自动生成）
 │   └── <书名>/
 │       ├── chapters.idx
@@ -377,7 +398,7 @@ SD 卡根目录/
 | minimp3 | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) | `src/minimp3.h` |
 | esp_codec_dev | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | `src/esp_codec_dev/` |
 | codec_board | [Espressif Modified MIT](src/codec_board/LICENSE) | `src/codec_board/` |
-| 思源黑体 | [SIL OFL 1.1](https://openfontlicense.org/) | `siyuan_hei_17.c` |
+| 思源黑体 | [SIL OFL 1.1](https://openfontlicense.org/) | `sd_fonts/siyuan_hei_<size>.sfnt`（SD 卡外挂） |
 
 #### ⚠️ codec_board 限制
 
@@ -385,7 +406,7 @@ SD 卡根目录/
 
 #### ⚠️ 字体文件
 
-`siyuan_hei_17.c` 是 [思源黑体 (Source Han Sans)](https://github.com/adobe-fonts/source-han-sans) 的位图子集衍生品，原始字体版权 © Adobe 和 Google，遵循 SIL OFL 1.1。字体文件可随软件分发但不得单独出售。修改后的字体已改名满足 OFL 要求。商业产品中使用该字体请自行确认符合 OFL 1.1 条款。
+`sd_fonts/*.sfnt` 是 [思源黑体 (Source Han Sans)](https://github.com/adobe-fonts/source-han-sans) 位图字库的 `.sfnt v1` 外挂格式衍生品，原始字体版权 © Adobe 和 Google，遵循 SIL OFL 1.1。字体文件可随软件分发但不得单独出售。修改后的字体已改名满足 OFL 要求。商业产品中使用该字体请自行确认符合 OFL 1.1 条款。
 
 ---
 
@@ -448,4 +469,14 @@ SD 卡根目录/
 
 ### 字体修改
 
-如需更换字体或调整大小，使用 `tools/gen_font.py` 从 OTF 文件重新生成，不要手动编辑 `siyuan_hei_17.c`。
+如需新增字号或更换字体，使用 `tools/gen_sd_font.py` 生成 `.sfnt` 文件并放入 SD 卡 `/fonts/`（文件名严格为 `siyuan_hei_<12..32>.sfnt`），也可通过 WiFi 传书页直接上传：
+
+```bash
+# 从原 17px LVGL C 字库精确转换
+python3 tools/gen_sd_font.py --from-c siyuan_hei_17.c --out sd_fonts/siyuan_hei_17.sfnt
+
+# 从 TTF/OTF/TTC 生成指定字号（例如 Noto Sans CJK SC）
+python3 tools/gen_sd_font.py --ttf NotoSansCJKsc-Regular.otf --index 2 --size 18 --out sd_fonts/siyuan_hei_18.sfnt
+```
+
+外挂格式 `.sfnt v1`：32B 头 + 8B/条码点区间表 + 10B/条字形度量表 + 连续 1bpp 位图；LVGL 通过 `lv_font_t` 回调实时取字形，不占用固件 Flash。

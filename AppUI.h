@@ -58,8 +58,8 @@ extern lv_obj_t *prevSelectedBookLabel;
 extern Reader reader;
 extern lv_obj_t *readerPage;
 extern std::vector<lv_obj_t*> lineLabels;     // 逐行 label（行数由真实字体行高与屏幕高度计算）
-// APP_FONT 宏定义在 user_config.h，此处仅声明字体符号供其他文件链接
-extern const lv_font_t siyuan_hei_17;
+extern std::vector<lv_obj_t*> lineLabels2;    // 精确两端对齐的第二段 label（每行最多 2 段）
+// APP_FONT 为运行时 SD 卡外挂字体（user_config.h 中通过 appFont() 获取）
 extern bool sdMounted;
 extern WebServer server;
 extern bool wifiAPStarted;
@@ -111,22 +111,57 @@ extern int selectIndex;
 // ========== 系统设置页面 ==========
 extern lv_obj_t *settingsPage;
 extern int settingsSelectedIndex;
-#define SETTINGS_ITEM_COUNT 5  // 0=关机时间, 1=锁屏时间, 2=同步时间, 3=WiFi传输, 4=闹钟
-// 关机/锁屏时间选项数量（供 EPaper_Clock.ino 循环取模使用）
+#define SETTINGS_ITEM_COUNT 7  // 0=关机,1=锁屏,2=字号,3=排版优化,4=同步时间,5=WiFi传输,6=闹钟
+// 选项数量（供选项弹窗使用）
 #define SHUTDOWN_OPTION_COUNT 5
 #define LOCK_OPTION_COUNT 5
 // 设置项当前值（持久化到 /settings.json）
 extern int settingsShutdownOptionIdx;       // 关机时间选项索引
 extern int settingsLockOptionIdx;           // 锁屏时间选项索引
+extern int settingsFontSize;                // 外挂字体字号（SD 卡 /fonts/siyuan_hei_<size>.sfnt）
+extern bool settingsLayoutOptimize;         // 排版优化开关（避头尾/两端对齐/缩进/段间空行）
 extern unsigned long settingsAutoShutdownMs; // 派生：自动关机毫秒数 (0=永不)
 extern unsigned long settingsAutoLockMs;     // 派生：自动锁屏毫秒数 (0=关闭)
+extern std::vector<uint8_t> availableFontSizes; // /fonts 扫描结果
 void createSettingsPage();
 void updateSettingsHighlight();
 void updateSettingsDisplay();
-void cycleShutdownOption();  // 循环到下一个关机时间选项
-void cycleLockOption();      // 循环到下一个锁屏时间选项
 bool loadSettings();
 void saveSettings();
+void applyFontSize(uint8_t size);           // 切换外挂字体字号并重新排版当前书
+void applyLayoutOptimize(bool on);          // 切换排版优化并重新排版当前页
+
+// ========== 通用选项弹窗（所有开关/选项类统一交互） ==========
+// 长按进入弹窗；弹窗内短按上下选择、长按 PWR 确定、长按 BOOT 取消
+enum ModalAction {
+    MODAL_NONE = 0,
+    MODAL_SHUTDOWN,
+    MODAL_LOCK,
+    MODAL_FONT_SIZE,
+    MODAL_LAYOUT_OPT,
+    MODAL_ALARM_ENABLE,
+    MODAL_ALARM_HOUR,
+    MODAL_ALARM_MINUTE,
+    MODAL_MUSIC_MODE,
+    MODAL_MUSIC_VOLUME
+};
+
+struct OptionModal {
+    bool active = false;
+    ModalAction action = MODAL_NONE;
+    const char* title = "";
+    std::vector<String> options;
+    int selected = 0;
+    int scrollOffset = 0;
+    lv_obj_t* page = nullptr;
+    std::vector<lv_obj_t*> labels;
+};
+extern OptionModal optionModal;
+void openOptionModal(ModalAction action);
+void closeOptionModal();
+void moveOptionModal(int delta);
+void confirmOptionModal();
+void cancelOptionModal();
 
 // ========== 闹钟功能 ==========
 extern lv_obj_t *alarmPage;          // 闹钟设置页

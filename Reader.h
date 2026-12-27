@@ -34,14 +34,16 @@ bool operator!=(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) { return fal
 // 不变量：
 //   [startOffset, endOffset) 为源文件字节区间；endOffset 为 UTF-8 字符边界。
 //   text 中 '\n' 分隔各行（含排版注入的段首缩进与段间空行）。
-//   lineLetterSpace[i] 为第 i 行在真实字体下实测求得的 LVGL letter_space（px），
-//   保证 lv_txt_get_width(line_i, font, letter_space_i) <= maxLineWidth。
+//   lineLetterSpace[i] 为第 i 行在真实字体下实测求得的均匀 LVGL letter_space（px）；
+//   lineExtraDots[i] 表示前 N 个字符间隙再各 +1px，用于整数字距无法精确填满版心时的
+//   精确两端对齐（实测总宽 == maxLineWidth，绝不溢出）。
 struct CachedPage {
     String   text;
     uint32_t startOffset = 0;
     uint32_t endOffset   = 0;
     uint32_t chapterIndex = 0;
     std::vector<int16_t, PSRAMAllocator<int16_t>> lineLetterSpace;
+    std::vector<uint8_t, PSRAMAllocator<uint8_t>> lineExtraDots;
     uint8_t  lineCount   = 0;
 };
 
@@ -80,6 +82,8 @@ public:
     int getPageLines()     const { return pageLines; }
     int getFontLineHeight() const { return fontLineHeight; }
     int getIndentWidth() const;
+    void setLayoutOptimize(bool on);
+    bool getLayoutOptimize() const { return layoutOptimize_; }
 
     uint32_t getCurrentChapterIndex() const { return currentChapter; }
     int32_t  getCurrentPageInChapter() const { return currentPageInChapter; }
@@ -92,6 +96,7 @@ private:
         String text;
         uint32_t nextOffset = 0;
         std::vector<int16_t, PSRAMAllocator<int16_t>> lineLetterSpace;
+        std::vector<uint8_t, PSRAMAllocator<uint8_t>> lineExtraDots;
         std::vector<uint32_t, PSRAMAllocator<uint32_t>> lineStartOffsets;
         uint8_t lineCount = 0;
     };
@@ -106,7 +111,7 @@ private:
     static bool isLineStartProhibited(uint32_t charCode);
     static bool isLineEndProhibited(uint32_t charCode);
     static bool isCombiningChar(uint32_t charCode);
-    int16_t calcMeasuredLetterSpace(const String& line, int maxWidth) const;
+    int16_t calcMeasuredLetterSpace(const String& line, int maxWidth, uint8_t& extraDots) const;
 
     // ========== 单页缓存与预取 ==========
     bool preparePage(uint32_t chapterIdx, uint32_t startOffset,
@@ -136,6 +141,7 @@ private:
     int maxPageHeight = 0;
     int pageLines = 0;
     int fontLineHeight = 0;
+    bool layoutOptimize_ = true;   // 排版优化开关：避头尾/两端对齐/缩进/空行折叠
 
     // ========== 文件与位置 ==========
     File file;
