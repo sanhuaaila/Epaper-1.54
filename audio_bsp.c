@@ -25,26 +25,30 @@ void audio_bsp_init(void) {
 }
 
 void audio_set_volume(uint8_t vol) {
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(playback, (float)vol));
+    if (!playback) return;
+    esp_codec_dev_set_out_vol(playback, (float)vol);
 }
 
 bool audio_play_start(int sample_rate, int channels, int bits_per_sample) {
     printf("[AUDIO] play_start: sr=%d ch=%d bits=%d playback=%p\n", sample_rate, channels, bits_per_sample, playback);
+    if (!playback) return false;
     esp_codec_dev_sample_info_t fs = {};
     fs.sample_rate = sample_rate;
     fs.channel = channels;
     fs.bits_per_sample = bits_per_sample;
-    ESP_ERROR_CHECK(esp_codec_dev_close(playback));
+    esp_codec_dev_close(playback);
     esp_err_t err = esp_codec_dev_open(playback, &fs);
     printf("[AUDIO] play_start: open result=%d (ESP_CODEC_DEV_OK=%d)\n", err, ESP_CODEC_DEV_OK);
     return err == ESP_CODEC_DEV_OK;
 }
 
 void audio_play_write(const void *data, size_t len) {
+    if (!playback || len == 0) return;
     esp_codec_dev_write(playback, (void *)data, len);
 }
 
 void audio_play_stop(void) {
     printf("[AUDIO] play_stop\n");
-    ESP_ERROR_CHECK(esp_codec_dev_close(playback));
+    if (!playback) return;
+    esp_codec_dev_close(playback);
 }

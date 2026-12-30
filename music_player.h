@@ -67,7 +67,7 @@ private:
     std::atomic<bool> playing{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> stopRequest{false};
-    uint8_t volume = 80;
+    std::atomic<uint8_t> volume{80};
     PlayMode playMode = PLAY_ORDER;
     // playFile 模式的任务输入参数（任务启动前写入，启动后不再并发修改）
     String taskFilePath;

@@ -166,12 +166,13 @@ bool hasForbiddenPunct(const uint8_t* p, int len) {
         int ulen = utf8SeqLen(c);
         if (ulen > len - i) return true;  // 截断的 UTF-8 视为非法
         if (ulen == 1) {
+            // 冒号在 "Chapter 1: ..." 与 "第1章：..." 中常见，不作为标题排除条件
             if (c == '.' || c == ',' || c == '!' || c == '?' || c == ';' ||
-                c == ':' || c == '"' || c == '\'' || c == '~') return true;
+                c == '"' || c == '\'' || c == '~') return true;
         } else if (ulen == 3) {
             uint32_t cp = utf8Codepoint(p + i, ulen);
             if (cp == 0x3002 || cp == 0xFF0C || cp == 0xFF01 || cp == 0xFF1F ||
-                cp == 0xFF1B || cp == 0xFF1A || cp == 0x3001 || cp == 0x201C ||
+                cp == 0xFF1B || cp == 0x3001 || cp == 0x201C ||
                 cp == 0x201D || cp == 0x2018 || cp == 0x2019 || cp == 0x300C ||
                 cp == 0x300D || cp == 0x300E || cp == 0x300F || cp == 0x2014) {
                 return true;
@@ -217,11 +218,14 @@ TitleMatch classifyTitle(const uint8_t* p, int len, uint8_t mask) {
         if (p[0] == 0xE3 && len >= 6 && p[1] == 0x80 && p[2] == 0x90) open = 3;  // 【
         else if (p[0] == '[') open = 1;
         if (open) {
-            int close = 0;
-            if (len > open + 2 && p[len-3] == 0xE3 && p[len-2] == 0x80 && p[len-1] == 0x91) close = 3;  // 】
-            else if (p[len-1] == ']') close = 1;
-            if (close) {
-                TitleMatch inner = classifyTitle(p + open, len - open - close, (uint8_t)((1 << G_DI) | (1 << G_EN) | (1 << G_SPEC)));
+            // 右括号后允许跟副标题（如 "【第1章】风起"），在行内查找配对右括号
+            int close = -1;
+            for (int i = open; i + 2 < len; i++) {
+                if (p[i] == 0xE3 && p[i+1] == 0x80 && p[i+2] == 0x91) { close = i; break; }
+                if (p[i] == ']') { close = i; break; }
+            }
+            if (close > open) {
+                TitleMatch inner = classifyTitle(p + open, close - open, (uint8_t)((1 << G_DI) | (1 << G_EN) | (1 << G_SPEC)));
                 if (inner.group) return inner;
             }
         }
@@ -410,6 +414,8 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
         uint32_t count[5] = {};
         uint32_t uniqueNums[5][32] = {};
         uint32_t uniqueCnt[5] = {};
+        float    scores[5] = {};
+        uint32_t brackCount = 0;
         uint32_t tocStreak = 0, nonTocStreak = 0;
         bool     inToc = false;
 
@@ -421,12 +427,19 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
             tocStreak = toc ? (tocStreak + 1) : 0;
             nonTocStreak = toc ? 0 : (nonTocStreak + 1);
             if (tocStreak >= 3) inToc = true;
-            else if (inToc && nonTocStreak >= 2) inToc = false;
-            if (inToc) continue;
-            TitleMatch m = classifyTitle((const uint8_t*)ls.line, ls.len, GROUP_MASK);
+            const uint8_t* lp = (const uint8_t*)ls.line;
+            TitleMatch m = classifyTitle(lp, ls.len, GROUP_MASK);
+            if (inToc) {
+                // 目录之后的第一个正文标题立即结束目录状态，不吞掉第一章
+                if (!toc && m.group) inToc = false;
+                else if (nonTocStreak >= 2) inToc = false;
+                if (inToc) continue;
+            }
             if (!m.group) continue;
             int gi = m.group;
             count[gi]++;
+            if (ls.len >= 6 && lp[0] == 0xE3 && lp[1] == 0x80 && lp[2] == 0x90) brackCount++;
+            else if (lp[0] == '[') brackCount++;
             if (m.number > 0) {
                 bool seen = false;
                 for (uint32_t k = 0; k < uniqueCnt[gi] && k < 32; k++) {
@@ -439,8 +452,8 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
 
         // 评分：count × 组权重 × 唯一率
         static const float WEIGHT[5] = { 0.0f, 1.5f, 2.0f, 1.2f, 1.0f };
-        float best = 0, second = 0;
-        int bestGi = -1, secondGi = -1;
+        float best = 0;
+        int bestGi = -1;
         for (int gi = 1; gi < 5; gi++) {
             if (count[gi] == 0) continue;
             float uniq = 1.0f;
@@ -449,13 +462,19 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
                 uniq = (r >= 0.5f) ? 1.0f : 0.3f;
             }
             float score = count[gi] * WEIGHT[gi] * uniq;
+            scores[gi] = score;
             CHLOG("pass%d G%d count=%u unique=%u score=%.1f", pass, gi, count[gi], uniqueCnt[gi], score);
-            if (score > best) { second = best; secondGi = bestGi; best = score; bestGi = gi; }
-            else if (score > second) { second = score; secondGi = gi; }
+            if (score > best) { best = score; bestGi = gi; }
         }
         if (bestGi >= 0 && best >= 2.0f) {
-            res.mask = (uint8_t)(1 << bestGi);
-            if (secondGi >= 0 && second >= best * 0.3f && second >= 2.0f) res.mask |= (uint8_t)(1 << secondGi);
+            // 采样得分显著的组全部纳入，避免多格式混排书籍后半段章节漏识别
+            uint8_t mask = 0;
+            for (int gi = 1; gi < 5; gi++) {
+                if (scores[gi] >= 2.0f) mask |= (uint8_t)(1 << gi);
+            }
+            // 【第N章】在 classifyTitle 中归入内部组，必须同时置位 G_BRACK 才能全量识别
+            if (brackCount >= 1) mask |= (uint8_t)(1 << G_BRACK);
+            res.mask = mask;
             res.found = true;
             CHLOG("pattern locked mask=0x%02X", res.mask);
             return res;
@@ -536,10 +555,12 @@ void indexBuilderTask(void*) {
         tocStreak = toc ? (tocStreak + 1) : 0;
         nonTocStreak = toc ? 0 : (nonTocStreak + 1);
         if (tocStreak >= 3) inToc = true;
-        else if (inToc && nonTocStreak >= 2) inToc = false;
-        if (inToc) continue;
-
         TitleMatch m = classifyTitle((const uint8_t*)ls.line, ls.len, sample.mask);
+        if (inToc) {
+            if (!toc && m.group) inToc = false;
+            else if (nonTocStreak >= 2) inToc = false;
+            if (inToc) continue;
+        }
         if (!m.group) continue;
 
         // 章号连续性：抑制正文叙述中偶发的"第X章"

@@ -18,8 +18,8 @@ MusicPlayer::~MusicPlayer() {
 bool MusicPlayer::init() {
     Serial.println("[MUSIC] init: calling audio_bsp_init");
     audio_bsp_init();
-    Serial.printf("[MUSIC] init: setting volume to %d\n", volume);
-    audio_set_volume(volume);
+    Serial.printf("[MUSIC] init: setting volume to %d\n", (int)volume.load());
+    audio_set_volume(volume.load());
     Serial.println("[MUSIC] init: done");
     return true;
 }
@@ -51,8 +51,10 @@ bool MusicPlayer::getIndexEntry(int index, uint8_t& format,
     if (!f) return false;
 
     uint32_t count = 0;
-    f.read((uint8_t*)&count, 4);
-    if (index >= (int)count) { f.close(); return false; }
+    if (f.read((uint8_t*)&count, 4) != 4) { f.close(); return false; }
+    if (count == 0 || count > 100000 ||
+        4 + (size_t)count * MUSIC_INDEX_RECORD_SIZE > f.size() ||
+        index >= (int)count) { f.close(); return false; }
 
     uint32_t offset = 4 + (uint32_t)index * MUSIC_INDEX_RECORD_SIZE;
     if (offset + MUSIC_INDEX_RECORD_SIZE > f.size()) { f.close(); return false; }
@@ -141,8 +143,12 @@ bool MusicPlayer::rebuildIndex(const String& dir) {
     }
     root.close();
 
-    // 写入索引文件
-    File idx = SD_MMC.open(MUSIC_INDEX_PATH, FILE_WRITE);
+    // 索引写入上限与 getCount 一致，避免海量文件耗尽堆内存
+    if (entries.size() > 100000) return false;
+
+    // 原子替换索引文件：先写 .tmp 再替换，避免断电写一半导致索引损坏
+    String tmpPath = String(MUSIC_INDEX_PATH) + ".tmp";
+    File idx = SD_MMC.open(tmpPath.c_str(), FILE_WRITE);
     if (!idx) {
         Serial.println("[MUSIC] rebuildIndex: cannot create index file");
         return false;
@@ -159,7 +165,13 @@ bool MusicPlayer::rebuildIndex(const String& dir) {
         idx.write(record, MUSIC_INDEX_RECORD_SIZE);
     }
 
+    idx.flush();
     idx.close();
+    SD_MMC.remove(MUSIC_INDEX_PATH);
+    if (!SD_MMC.rename(tmpPath.c_str(), MUSIC_INDEX_PATH)) {
+        SD_MMC.remove(tmpPath.c_str());
+        return false;
+    }
     Serial.printf("[MUSIC] rebuildIndex: wrote %d entries to index\n", count);
     return true;
 }
@@ -389,6 +401,11 @@ bool MusicPlayer::playWAV(File& file) {
         }
         uint32_t chunkSize = chunkHeader[4] | (chunkHeader[5] << 8) |
                              (chunkHeader[6] << 16) | (chunkHeader[7] << 24);
+        uint32_t pos = file.position();
+        if (pos > file.size() || chunkSize > file.size() - pos) {
+            Serial.println("[MUSIC] WAV: chunk exceeds file size");
+            return false;
+        }
 
         if (chunkHeader[0] == 'f' && chunkHeader[1] == 'm' && chunkHeader[2] == 't' && chunkHeader[3] == ' ') {
             // fmt chunk：至少 16 字节（PCM）
@@ -438,7 +455,7 @@ bool MusicPlayer::playWAV(File& file) {
         totalBytes = dataSize;
     }
 
-    audio_set_volume(volume);
+    audio_set_volume(volume.load());
     if (!audio_play_start(sampleRate, numChannels, bitsPerSample)) {
         Serial.println("[MUSIC] WAV: codec open failed, abort");
         return false;
@@ -509,8 +526,9 @@ bool MusicPlayer::playMP3(File& file) {
     size_t bytesLeft = 0;
     uint8_t* readPtr = readBuf;
     bool headerParsed = false;
+    int decodedFrames = 0;
 
-    audio_set_volume(volume);
+    audio_set_volume(volume.load());
 
     while (!stopRequest) {
         if (paused) {
@@ -541,7 +559,7 @@ bool MusicPlayer::playMP3(File& file) {
             if (info.frame_bytes > 0) {
                 // 防止 unsigned 下溢：frame_bytes 可能大于 bytesLeft（残缺帧），
                 // 若直接相减会得到 SIZE_MAX，下一轮解码会越界读取堆内存
-                if ((size_t)info.frame_bytes > bytesLeft) break;
+                if (info.frame_bytes < 0 || (size_t)info.frame_bytes > bytesLeft) break;
                 readPtr += info.frame_bytes;
                 bytesLeft -= info.frame_bytes;
             } else {
@@ -568,6 +586,7 @@ bool MusicPlayer::playMP3(File& file) {
             headerParsed = true;
         }
 
+        decodedFrames++;
         // 输出 PCM 数据
         size_t pcmBytes = samples * info.channels * sizeof(int16_t);
         audio_play_write(pcmBuf, pcmBytes);
@@ -575,7 +594,7 @@ bool MusicPlayer::playMP3(File& file) {
         vTaskDelay(pdMS_TO_TICKS(2));  // 每帧解码后让出 CPU，确保按键响应
 
         // 防止 unsigned 下溢：正常情况下 frame_bytes <= bytesLeft，但残缺帧可能例外
-        if ((size_t)info.frame_bytes > bytesLeft) break;
+        if (info.frame_bytes < 0 || (size_t)info.frame_bytes > bytesLeft) break;
         readPtr += info.frame_bytes;
         bytesLeft -= info.frame_bytes;
 
@@ -586,5 +605,5 @@ bool MusicPlayer::playMP3(File& file) {
     }
 
     cleanup();
-    return true;
+    return decodedFrames > 0;
 }

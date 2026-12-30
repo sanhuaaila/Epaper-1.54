@@ -119,19 +119,22 @@ extern int settingsSelectedIndex;
 // 设置项当前值（持久化到 /settings.json）
 extern int settingsShutdownOptionIdx;       // 关机时间选项索引
 extern int settingsLockOptionIdx;           // 锁屏时间选项索引
-extern int settingsFontSize;                // 实时光栅化字号（12..32px，动态切换）
+extern int settingsFontSize;                // 实时光栅化字号（7 档之一）
 extern String settingsFontPath;             // 当前 SD 卡通用字体文件路径 (/fonts/*.ttf)
 extern bool settingsLayoutOptimize;         // 排版优化开关（避头尾/两端对齐/缩进/段间空行）
 extern unsigned long settingsAutoShutdownMs; // 派生：自动关机毫秒数 (0=永不)
 extern unsigned long settingsAutoLockMs;     // 派生：自动锁屏毫秒数 (0=关闭)
 extern std::vector<String> availableFonts;  // /fonts 扫描结果（通用 TTF 路径）
+extern const uint8_t fontSizeLevels[FONT_SIZE_LEVEL_COUNT];
+uint8_t normalizeFontSize(int size);        // 归一化到最接近的档位
+int fontSizeLevelIndex(int size);           // 返回档位下标，不在档位中返回 -1
 void createSettingsPage();
 void updateSettingsHighlight();
 void updateSettingsDisplay();
 bool loadSettings();
 void saveSettings();
 bool applyFontFile(const String& path);     // 切换 SD 卡字体文件并重新排版当前书
-void applyFontSize(uint8_t size);           // 切换字号并重新排版当前书
+bool applyFontSize(uint8_t size);           // 切换字号并重新排版当前书
 void applyLayoutOptimize(bool on);          // 切换排版优化并重新排版当前页
 
 // ========== 通用选项弹窗（所有开关/选项类统一交互） ==========

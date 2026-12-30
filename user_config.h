@@ -23,8 +23,10 @@
 const lv_font_t* appFont();
 #define APP_FONT  (*appFont())
 
-// 默认字号（可在设置页切换，实际可选字号由 /fonts 目录扫描得到）
-#define DEFAULT_FONT_SIZE  17
+// 字号 7 档（设置页上下可调节，单 TTF 文件实时光栅化）
+#define FONT_SIZE_LEVEL_COUNT 7
+#define FONT_SIZE_LEVELS      { 14, 17, 20, 23, 26, 29, 32 }
+#define DEFAULT_FONT_SIZE     17
 
 // ========== 列表 / 分页布局参数 ==========
 // 列表行高：从字体 line_height 派生，换字体自动适配
@@ -52,8 +54,8 @@ const lv_font_t* appFont();
 #define CHAPTERS_PER_GROUP 30
 
 // ========== 阅读器参数 ==========
-// 自动保存间隔（毫秒）
-#define AUTOSAVE_INTERVAL_MS  60000
+// 阅读进度自动保存间隔（毫秒）：每次翻页/跳章即原子落盘，间隔仅用于抑制重复同偏移写入
+#define AUTOSAVE_INTERVAL_MS  0
 // 预渲染触发阈值（距章首/章尾剩余页数）
 #define PRERENDER_THRESHOLD   2
 

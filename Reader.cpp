@@ -851,16 +851,52 @@ bool Reader::jumpToChapter(uint32_t chapterIndex) {
     return true;
 }
 
-// ========== 进度持久化 ==========
+// ========== 进度持久化：原子替换 + 定长校验记录 ==========
+// 记录固定 12B：magic(4) + offset(4) + checksum(4)
+// 写 .tmp 并刷盘后再替换目标；断电最多留下未替换的 .tmp 或完整旧文件。
+namespace {
+constexpr uint32_t PROG_MAGIC = 0x50524731u;  // "PRG1"
+inline void putLE32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+inline uint32_t getLE32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline uint32_t progChecksum(uint32_t off) {
+    return PROG_MAGIC ^ off ^ ~off ^ 0x9E3779B9u;
+}
+bool readProgressRecord(const String& path, uint32_t& off) {
+    File f = SD_MMC.open(path.c_str(), FILE_READ);
+    if (!f) return false;
+    uint8_t rec[12];
+    bool ok = f.read(rec, 12) == 12 &&
+              getLE32(rec) == PROG_MAGIC &&
+              getLE32(rec + 8) == progChecksum(getLE32(rec + 4));
+    if (ok) off = getLE32(rec + 4);
+    f.close();
+    return ok;
+}
+} // namespace
 
 void Reader::saveProgress() {
     if (filePath.isEmpty()) return;
-    uint32_t off = currentOffset;
-    File f = SD_MMC.open(offsetPath(), FILE_WRITE);
-    if (f) {
-        if (f.write((uint8_t*)&off, 4) == 4) { f.flush(); f.close(); }
-        else { f.close(); SD_MMC.remove(offsetPath()); }
-    }
+    uint8_t rec[12];
+    putLE32(rec, PROG_MAGIC);
+    putLE32(rec + 4, currentOffset);
+    putLE32(rec + 8, progChecksum(currentOffset));
+
+    String tmp = cacheDirPath() + "progress.tmp";
+    String dst = offsetPath();
+    File f = SD_MMC.open(tmp.c_str(), FILE_WRITE);
+    if (!f) return;
+    bool ok = f.write(rec, 12) == 12;
+    f.flush();
+    f.close();
+    if (!ok) { SD_MMC.remove(tmp.c_str()); return; }
+    SD_MMC.remove(dst.c_str());
+    if (!SD_MMC.rename(tmp.c_str(), dst.c_str())) SD_MMC.remove(tmp.c_str());
 }
 
 void Reader::maybeAutoSave() {
@@ -875,11 +911,10 @@ void Reader::maybeAutoSave() {
 
 uint32_t Reader::loadProgress() {
     if (filePath.isEmpty()) return 0;
-    File f = SD_MMC.open(offsetPath(), FILE_READ);
-    if (!f) return 0;
     uint32_t off = 0;
-    if (f.read((uint8_t*)&off, 4) != 4) off = 0;
-    f.close();
+    if (!readProgressRecord(offsetPath(), off)) {
+        if (!readProgressRecord(cacheDirPath() + "progress.tmp", off)) return 0;
+    }
     return (off < fileSize) ? off : 0;
 }
 

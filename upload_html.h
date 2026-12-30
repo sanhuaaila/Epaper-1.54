@@ -75,7 +75,7 @@ input[type="file"]::file-selector-button:focus{outline:none!important;box-shadow
     <div style="margin-top:10px"><button class="btn" id="ub" disabled>⬆️ 上传</button></div>
     <div id="upb" style="display:none;margin:10px 0"><div class="progress"><div class="bar" id="ubar">0%</div></div></div>
     <div style="margin-top:16px;border-top:1px solid #eee;padding-top:12px">
-      <p style="font-size:.82rem;color:#6c757d;margin-bottom:8px">通用字体文件（TrueType 轮廓 .ttf/.otf/.ttc），上传后自动加载；可在「设置 → 字体 / 字号」中切换（12–32px 实时光栅化）</p>
+      <p style="font-size:.82rem;color:#6c757d;margin-bottom:8px">通用字体文件（TrueType 轮廓 .ttf/.otf/.ttc），上传后设备端自动加载并刷新显示；可在「设置 → 字体 / 字号」中切换已有字体与 7 档字号</p>
       <input type="file" id="ffi" accept=".ttf,.TTF,.otf,.OTF,.ttc,.TTC">
       <div style="margin-top:10px"><button class="btn" id="fub" disabled>⬆️ 上传字体</button></div>
     </div>
