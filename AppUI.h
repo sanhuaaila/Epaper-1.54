@@ -30,6 +30,7 @@ enum AppState {
     STATE_MUSIC_PLAY,
     STATE_MUSIC_SETTINGS,
     STATE_PROVISIONING,     // AP 配网模式：手机连接热点 -> 输入 WiFi 信息
+    STATE_FONT_SETUP,       // 首次字体引导：STA 传输模式，等待手机上传通用 TTF 字体
     STATE_TRANSFER,         // STA 传输模式：设备已连 WiFi，显示局域网 IP
     STATE_WIFI_CONNECTING,  // WiFi 连接中（过渡状态）
     STATE_SETTINGS,         // 系统设置页面（关机时间/锁屏时间/同步时间/配网）
@@ -111,24 +112,26 @@ extern int selectIndex;
 // ========== 系统设置页面 ==========
 extern lv_obj_t *settingsPage;
 extern int settingsSelectedIndex;
-#define SETTINGS_ITEM_COUNT 7  // 0=关机,1=锁屏,2=字号,3=排版优化,4=同步时间,5=WiFi传输,6=闹钟
+#define SETTINGS_ITEM_COUNT 8  // 0=关机,1=锁屏,2=字体,3=字号,4=排版优化,5=同步时间,6=WiFi传输,7=闹钟
 // 选项数量（供选项弹窗使用）
 #define SHUTDOWN_OPTION_COUNT 5
 #define LOCK_OPTION_COUNT 5
 // 设置项当前值（持久化到 /settings.json）
 extern int settingsShutdownOptionIdx;       // 关机时间选项索引
 extern int settingsLockOptionIdx;           // 锁屏时间选项索引
-extern int settingsFontSize;                // 外挂字体字号（SD 卡 /fonts/siyuan_hei_<size>.sfnt）
+extern int settingsFontSize;                // 实时光栅化字号（12..32px，动态切换）
+extern String settingsFontPath;             // 当前 SD 卡通用字体文件路径 (/fonts/*.ttf)
 extern bool settingsLayoutOptimize;         // 排版优化开关（避头尾/两端对齐/缩进/段间空行）
 extern unsigned long settingsAutoShutdownMs; // 派生：自动关机毫秒数 (0=永不)
 extern unsigned long settingsAutoLockMs;     // 派生：自动锁屏毫秒数 (0=关闭)
-extern std::vector<uint8_t> availableFontSizes; // /fonts 扫描结果
+extern std::vector<String> availableFonts;  // /fonts 扫描结果（通用 TTF 路径）
 void createSettingsPage();
 void updateSettingsHighlight();
 void updateSettingsDisplay();
 bool loadSettings();
 void saveSettings();
-void applyFontSize(uint8_t size);           // 切换外挂字体字号并重新排版当前书
+bool applyFontFile(const String& path);     // 切换 SD 卡字体文件并重新排版当前书
+void applyFontSize(uint8_t size);           // 切换字号并重新排版当前书
 void applyLayoutOptimize(bool on);          // 切换排版优化并重新排版当前页
 
 // ========== 通用选项弹窗（所有开关/选项类统一交互） ==========
@@ -137,6 +140,7 @@ enum ModalAction {
     MODAL_NONE = 0,
     MODAL_SHUTDOWN,
     MODAL_LOCK,
+    MODAL_FONT_FILE,
     MODAL_FONT_SIZE,
     MODAL_LAYOUT_OPT,
     MODAL_ALARM_ENABLE,
@@ -227,6 +231,7 @@ int tryConnectSTA(const String& ssid, const String& password, int timeoutMs);
 // 确保 Web 路由已注册（仅注册一次）
 void ensureWebRoutes();
 void createProvisioningPage();
+void createFontSetupPage();
 void createTransferPage();
 void handleFileUpload();
 void handleUploadReply();

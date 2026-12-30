@@ -201,25 +201,6 @@ bool isPhysicalLineStart(File& f, uint32_t chapterStart, uint32_t startOffset) {
     return ok && (prev == '\n' || prev == '\r');
 }
 
-// 从 [from, to) 中寻找第一个物理行首（'\n' 之后），用于确定反向重排的起点
-uint32_t nextPhysicalLineStart(File& f, uint32_t from, uint32_t to, uint32_t chapterStart) {
-    if (from <= chapterStart) return chapterStart;
-    constexpr uint32_t STEP = 256;
-    uint8_t buf[STEP];
-    uint32_t pos = from;
-    while (pos < to) {
-        uint32_t hi = pos + STEP < to ? pos + STEP : to;
-        if (f.position() != pos) { if (!f.seek(pos)) return to; }
-        size_t n = f.read(buf, hi - pos);
-        if (n == 0) return to;
-        for (size_t i = 0; i < n; i++) {
-            if (buf[i] == '\n') return pos + (uint32_t)i + 1;
-        }
-        pos += (uint32_t)n;
-    }
-    return to;
-}
-
 } // namespace
 
 // ========== 辅助函数 ==========
@@ -613,7 +594,7 @@ void Reader::syncIndex() {
         currentChapter = chapterMgr.getCurrentIndex(currentOffset);
         currentOffset = chapterStartOf(currentChapter) <= currentOffset ? currentOffset : chapterStartOf(currentChapter);
     }
-    prevBatch.clear();
+    pageHistoryCount = 0;
     hasNextCache = false;
 }
 
@@ -670,7 +651,7 @@ bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset) {
         curPage.chapterIndex = chapterIdx;
         currentChapter = chapterIdx;
         currentOffset = cStart;
-        prevBatch.clear();
+            pageHistoryCount = 0;
         hasNextCache = false;
         prefetchForward();
         return true;
@@ -680,63 +661,54 @@ bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset) {
     curPage = std::move(page);
     currentChapter = chapterIdx;
     currentOffset = curPage.startOffset;
-    prevBatch.clear();
+    pageHistoryCount = 0;
     hasNextCache = false;
     prefetchForward();
     return true;
 }
 
-// ========== 有界反向锚定：严格按全局行网格重建上一页序列 ==========
-// 行切分是物理行局部确定性的：从任意物理行首出发得到的行序列与从章首出发的
-// 全局行序列逐行一致。因此目标页起点 T（全局行号 k*N）的前一页起点必为
-// 全局行号 (k-1)*N 的行首。反向在 2 页字节上界内取一个物理行首 L0，调用
-// 同一个 layoutLines(collectStarts=true) 枚举行首，按 N 行步长定位并用
-// preparePage() 逐页校验 endOffset，保证 prev → next 完全回到同一页边界与文本。
+// ========== 有界页起点历史 ==========
+void Reader::pushPageHistory(uint32_t start, uint32_t chapter) {
+    if (pageHistoryCount < PAGE_HISTORY_CAP) {
+        pageHistory[pageHistoryCount++] = {start, chapter};
+    } else {
+        memmove(pageHistory, pageHistory + 1,
+                (size_t)(PAGE_HISTORY_CAP - 1) * sizeof(PageMark));
+        pageHistory[PAGE_HISTORY_CAP - 1] = {start, chapter};
+    }
+}
+
+// ========== 有界反向锚定：按正向同一排版引擎递推重建页起点历史 ==========
+// 正向页边界链是确定性的：P(0)=章首，P(k)=preparePage(P(k-1)).endOffset。
+// 顺序阅读时每次 nextPage 将真实页起点压入固定 64 项历史栈，prevPage 精确弹栈
+// 并用 preparePage() 真实重排；跳转后栈空时从章首按同一 preparePage 递推重建，
+// 递推页数硬上界 512，故内存恒定、耗时毫秒级、无任何行网格假设或预测估算。
 bool Reader::fillPrevBatch() {
-    prevBatch.clear();
+    pageHistoryCount = 0;
     uint32_t chIdx = currentChapter;
-    uint32_t endLimit = curPage.startOffset;
+    uint32_t target = curPage.startOffset;
     uint32_t startLimit = chapterStartOf(chIdx);
-    if (endLimit <= startLimit) {
+    if (target <= startLimit) {
         if (chIdx == 0) return false;
         chIdx--;
-        endLimit = startLimit;
+        target = startLimit;
         startLimit = chapterStartOf(chIdx);
     }
-    if (endLimit <= startLimit) return false;
-
-    // 严格字节上界：每行最多 (maxLineWidth+1)*4 字节（字形最窄 1px，UTF-8 最多 4B）
-    uint32_t pageByteBound = (uint32_t)pageLines * (uint32_t)(maxLineWidth + 1) * 4u;
-    uint32_t window = pageByteBound * 2u;
-    if (window < 4096) window = 4096;
-    uint32_t winStart = (endLimit > window) ? (endLimit - window) : startLimit;
-    if (winStart < startLimit) winStart = startLimit;
-    winStart = alignToCharBoundary(file, startLimit, winStart);
-    uint32_t L0 = nextPhysicalLineStart(file, winStart, endLimit, startLimit);
-    if (L0 >= endLimit) return false;
-
-    // 扫描行数硬上界：保证反向锚定内存恒定（4096 * 4B = 16KB）
-    constexpr int MAX_PREV_SCAN_LINES = 4096;
-    PageLayoutResult lines = layoutLines(L0, startLimit, endLimit, MAX_PREV_SCAN_LINES, true, false);
-    if (lines.lineStartOffsets.size() < 2) return false;
-    if (lines.lineStartOffsets.back() != endLimit) return false;
-
-    int idxT = (int)lines.lineStartOffsets.size() - 1;
+    if (target <= startLimit) return false;
     uint32_t chEnd = chapterEndOf(chIdx);
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>> seq;
-    for (int k = 1; ; k++) {
-        int idxStart = idxT - k * pageLines;
-        if (idxStart < 0) break;
-        uint32_t start = lines.lineStartOffsets[idxStart];
-        uint32_t expectedEnd = lines.lineStartOffsets[idxStart + pageLines];
-        CachedPage tmp;
-        if (!preparePage(chIdx, start, chEnd, tmp)) break;
-        if (tmp.endOffset != expectedEnd) break;
-        seq.insert(seq.begin(), std::move(tmp));
+
+    constexpr int MAX_REBUILD_PAGES = 512;
+    uint32_t off = startLimit;
+    uint32_t lastEnd = off;
+    for (int i = 0; i < MAX_REBUILD_PAGES && off < target; i++) {
+        CachedPage p;
+        if (!preparePage(chIdx, off, chEnd, p)) break;
+        pushPageHistory(off, chIdx);
+        lastEnd = p.endOffset;
+        if (lastEnd <= off) break;
+        off = lastEnd;
     }
-    if (seq.empty()) return false;
-    prevBatch = std::move(seq);
-    return true;
+    return pageHistoryCount > 0 && lastEnd == target;
 }
 
 // ========== 打开/关闭（O(1)） ==========
@@ -796,7 +768,7 @@ void Reader::close() {
     curPage = CachedPage();
     nextPageCache = CachedPage();
     hasNextCache = false;
-    prevBatch.clear();
+    pageHistoryCount = 0;
     filePath = "";
     fileSize = 0;
     currentOffset = 0;
@@ -812,8 +784,7 @@ bool Reader::nextPage() {
     if (!file) return false;
     syncIndex();
     if (hasNextCache) {
-        if (prevBatch.size() >= 8) prevBatch.erase(prevBatch.begin());
-        prevBatch.push_back(std::move(curPage));
+        pushPageHistory(curPage.startOffset, currentChapter);
         curPage = std::move(nextPageCache);
         hasNextCache = false;
     } else {
@@ -821,15 +792,16 @@ bool Reader::nextPage() {
         if (nextOff >= chapterEndOf(currentChapter)) {
             uint32_t nextCh = currentChapter + 1;
             if (nextCh >= chapterMgr.getCount()) return false;
+            PageMark oldMark{curPage.startOffset, currentChapter};
             if (!loadPageAtChapter(nextCh, chapterStartOf(nextCh))) return false;
+            pushPageHistory(oldMark.start, oldMark.chapter);
             currentPageInChapter = 0;
             maybeAutoSave();
             return true;
         }
         CachedPage page;
         if (!preparePage(currentChapter, nextOff, chapterEndOf(currentChapter), page)) return false;
-        if (prevBatch.size() >= 8) prevBatch.erase(prevBatch.begin());
-        prevBatch.push_back(std::move(curPage));
+        pushPageHistory(curPage.startOffset, currentChapter);
         curPage = std::move(page);
         prefetchForward();
     }
@@ -843,11 +815,13 @@ bool Reader::nextPage() {
 bool Reader::prevPage() {
     if (!file) return false;
     syncIndex();
-    if (prevBatch.empty() && !fillPrevBatch()) return false;
+    if (pageHistoryCount == 0 && !fillPrevBatch()) return false;
+    PageMark mark = pageHistory[--pageHistoryCount];
+    CachedPage page;
+    if (!preparePage(mark.chapter, mark.start, chapterEndOf(mark.chapter), page)) return false;
     nextPageCache = std::move(curPage);
     hasNextCache = true;
-    curPage = std::move(prevBatch.back());
-    prevBatch.pop_back();
+    curPage = std::move(page);
     currentChapter = curPage.chapterIndex;
     currentOffset = curPage.startOffset;
     if (currentPageInChapter > 0) currentPageInChapter--;

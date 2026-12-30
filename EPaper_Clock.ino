@@ -176,7 +176,7 @@ Reader reader;
 lv_obj_t *readerPage = NULL;
 // contentLabel 已由 lineLabels[7] 替代（逐行标签支持两端对齐）
 
-#include "SDFont.h"
+#include "TTFont.h"
 
 bool sdMounted = false;
 unsigned long lastActivityTime = 0;
@@ -411,7 +411,10 @@ static void checkAlarmFire() {
         if (!sdMounted) {
             sdMounted = mountSDCard();
             if (sdMounted) {
-                SDFont::instance().load(settingsFontSize);
+                if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
+                if (!settingsFontPath.isEmpty()) {
+                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
+                }
                 scanBookshelf();
             }
         }
@@ -496,7 +499,7 @@ void setup() {
     if (sdMounted) {
         if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
         loadWiFiConfig();
-        loadSettings();   // 内含 SDFont::scanAvailableSizes 与 SDFont::instance().load
+        loadSettings();   // 内含 TTFont::scanAvailableSizes 与 TTFont::instance().load
         loadAlarm();
         scanBookshelf();
         hasScreenSaver = SD_MMC.exists("/screensaver.raw");
@@ -509,7 +512,7 @@ void setup() {
     lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
     lv_obj_t *label = lv_label_create(scr);
     lv_obj_set_style_text_font(label, &APP_FONT, 0);
-    lv_label_set_text(label, SDFont::instance().isLoaded() ? "启动中..." : "Booting: font missing");
+    lv_label_set_text(label, TTFont::instance().isLoaded() ? "启动中..." : "Booting: install a TTF font");
     lv_obj_center(label);
     lv_refr_now(NULL);
     lvgl_port_force_full_refresh();
@@ -529,14 +532,41 @@ void setup() {
         syncTimeFromNTP(false);
     }
 
-    createMainPage();
-    lv_scr_load(mainPage);
-
-    // 启动后降频至 80MHz 节能
-    setPowerMode(false);
+    // 启动引导：先配网 → 再强制上传字体 → 最后进入主界面
+    if (!wifiConfigLoaded) {
+        setPowerMode(true);
+        currentState = STATE_PROVISIONING;
+        startProvisioningMode();
+        createProvisioningPage();
+        lv_scr_load(provisioningPage);
+        lv_refr_now(NULL);
+        lvgl_port_force_full_refresh();
+    } else if (!TTFont::instance().isLoaded()) {
+        setPowerMode(true);
+        int res = tryConnectSTA(wifiConfigSSID, wifiConfigPassword, WIFI_CONNECT_TIMEOUT_MS);
+        if (res == 0) {
+            startTransferMode();
+            currentState = STATE_FONT_SETUP;
+            createFontSetupPage();
+            lv_scr_load(transferPage);
+            lv_refr_now(NULL);
+            lvgl_port_force_full_refresh();
+        } else {
+            currentState = STATE_PROVISIONING;
+            startProvisioningMode();
+            createProvisioningPage();
+            lv_scr_load(provisioningPage);
+            lv_refr_now(NULL);
+            lvgl_port_force_full_refresh();
+        }
+    } else {
+        createMainPage();
+        lv_scr_load(mainPage);
+        setPowerMode(false);
+    }
     lastActivityTime = millis();
 
-    // 主页已显示 + 按键采样已开放
+    // 主页/引导页已显示 + 按键采样已开放
     g_bootComplete = true;
 }
 
@@ -663,9 +693,14 @@ void loop() {
         Serial.println("[TIME] Provisioning success, starting NTP sync...");
         ntpSyncAndWait(5000);  // WiFi 已连接，直接同步
 
-        // 切换到传输模式（保持 AP+STA 5 秒让手机读到成功消息）
-        currentState = STATE_TRANSFER;
-        createTransferPage();
+        // 保持 AP+STA 5 秒让手机读到成功消息；未安装字体则先进入字体引导
+        if (!TTFont::instance().isLoaded()) {
+            currentState = STATE_FONT_SETUP;
+            createFontSetupPage();
+        } else {
+            currentState = STATE_TRANSFER;
+            createTransferPage();
+        }
         lv_scr_load(transferPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
@@ -677,14 +712,14 @@ void loop() {
 
     // 配网成功后延迟 5 秒关闭 AP（让手机有时间读到成功响应）
     if (apShutdownPendingTime > 0 && elapsed(apShutdownPendingTime) > 5000) {
-        if (currentState == STATE_TRANSFER) {
-            // 切换到纯 STA 模式
+        if (currentState == STATE_TRANSFER || currentState == STATE_FONT_SETUP) {
             WiFi.softAPdisconnect(true);
             WiFi.mode(WIFI_STA);
             wifiAPIP = WiFi.localIP().toString();
-            // 更新 IP 显示
             if (transferIPLabel) {
-                String ipText = String("IP: ") + wifiAPIP;
+                String ipText = (currentState == STATE_FONT_SETUP)
+                    ? (String("http://") + wifiAPIP)
+                    : (String("IP: ") + wifiAPIP);
                 lv_label_set_text(transferIPLabel, ipText.c_str());
             }
             Serial.printf("[WIFI] AP stopped, STA IP: %s\n", wifiAPIP.c_str());
@@ -800,7 +835,10 @@ static void handlePwrShortPress() {
         if (!sdMounted) {
             sdMounted = mountSDCard();
             if (sdMounted) {
-                SDFont::instance().load(settingsFontSize);
+                if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
+                if (!settingsFontPath.isEmpty()) {
+                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
+                }
                 scanBookshelf();
             }
         }
@@ -938,6 +976,7 @@ static void handlePwrLongPress() {
         break;
     }
     case STATE_PROVISIONING:
+    case STATE_FONT_SETUP:
     case STATE_TRANSFER: {
         // WiFi 页面长按 PWR 关机：先关 WiFi 再走统一关机流程
         stopWiFiMode();
@@ -975,13 +1014,15 @@ static void handlePwrLongPress() {
         } else if (settingsSelectedIndex == 1) {
             openOptionModal(MODAL_LOCK);
         } else if (settingsSelectedIndex == 2) {
-            openOptionModal(MODAL_FONT_SIZE);
+            openOptionModal(MODAL_FONT_FILE);
         } else if (settingsSelectedIndex == 3) {
-            openOptionModal(MODAL_LAYOUT_OPT);
+            openOptionModal(MODAL_FONT_SIZE);
         } else if (settingsSelectedIndex == 4) {
+            openOptionModal(MODAL_LAYOUT_OPT);
+        } else if (settingsSelectedIndex == 5) {
             // 同步时间：主动触发 NTP 同步（显示结果）
             syncTimeFromNTP(true);
-        } else if (settingsSelectedIndex == 5) {
+        } else if (settingsSelectedIndex == 6) {
             // WiFi传输：已配网→连接WiFi进入传输页面，未配网→提示去配网
             if (wifiConfigLoaded) {
                 setPowerMode(true);
@@ -1073,7 +1114,7 @@ static void handlePwrLongPress() {
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
             }
-        } else if (settingsSelectedIndex == 6) {
+        } else if (settingsSelectedIndex == 7) {
             // 闹钟 → 进入闹钟设置页面
             currentState = STATE_ALARM;
             alarmSelectedIndex = 0;
@@ -1470,7 +1511,7 @@ static void handleBootLongPress() {
     case STATE_ALARM:
         // BOOT 长按：返回设置页
         currentState = STATE_SETTINGS;
-        settingsSelectedIndex = 6;
+        settingsSelectedIndex = 7;
         createSettingsPage();
         lv_scr_load(settingsPage);
         break;
@@ -1486,6 +1527,7 @@ static void handleBootLongPress() {
         lvgl_port_force_full_refresh();
         lv_scr_load(settingsPage);
         break;
+    case STATE_FONT_SETUP:
     case STATE_TRANSFER:
         // BOOT 长按：退出传输模式，断开 WiFi，返回设置页
         stopWiFiMode();

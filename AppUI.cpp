@@ -8,7 +8,7 @@
 #include <time.h>
 #include "upload_html.h"
 #include "TextImport.h"
-#include "SDFont.h"
+#include "TTFont.h"
 #include "provisioning_html.h"
 
 extern void updateBatteryDisplay();
@@ -36,6 +36,7 @@ static bool uploadBeginBuf() {
 // 分块缓冲写入 SD，满 32KB 时刷盘
 static void uploadWriteChunk(HTTPUpload& upload) {
     if (!uploadFile || !uploadBuf || uploadWriteFailed) return;
+    if (!upload.buf) return;
     const uint8_t* src = upload.buf;
     size_t remaining = upload.currentSize;
     while (remaining > 0) {
@@ -69,6 +70,7 @@ static bool uploadFinish() {
         uploadFile.close();
         ok = !uploadWriteFailed;
     }
+    if (uploadFile) uploadFile.close();
     uploadResetBuf();
     return ok;
 }
@@ -157,8 +159,9 @@ unsigned long settingsAutoShutdownMs = 0;          // 默认永不
 unsigned long settingsAutoLockMs = 600000UL;       // 默认10分钟
 static lv_obj_t *settingsItemLabels[SETTINGS_ITEM_COUNT] = {NULL};
 int settingsFontSize = DEFAULT_FONT_SIZE;
+String settingsFontPath;
 bool settingsLayoutOptimize = true;
-std::vector<uint8_t> availableFontSizes;
+std::vector<String> availableFonts;
 static int settingsScrollOffset = 0;
 
 // 关机时间预设：0=15分钟, 1=30分钟, 2=45分钟, 3=60分钟, 4=永不
@@ -614,12 +617,23 @@ void updateSettingsDisplay() {
         lv_label_set_text(settingsItemLabels[1], s.c_str());
     }
     if (settingsItemLabels[2]) {
-        lv_label_set_text_fmt(settingsItemLabels[2], "字号: %dpx", settingsFontSize);
+        String fn = settingsFontPath;
+        int slash = fn.lastIndexOf('/');
+        if (slash >= 0) fn = fn.substring(slash + 1);
+        int dot = fn.lastIndexOf('.');
+        if (dot > 0) fn = fn.substring(0, dot);
+        if (fn.length() > 14) fn = fn.substring(0, 14);
+        String s = "字体: ";
+        s += fn.isEmpty() ? "未加载" : fn;
+        lv_label_set_text(settingsItemLabels[2], s.c_str());
     }
     if (settingsItemLabels[3]) {
+        lv_label_set_text_fmt(settingsItemLabels[3], "字号: %dpx", settingsFontSize);
+    }
+    if (settingsItemLabels[4]) {
         String s = "排版优化: ";
         s += settingsLayoutOptimize ? "开" : "关";
-        lv_label_set_text(settingsItemLabels[3], s.c_str());
+        lv_label_set_text(settingsItemLabels[4], s.c_str());
     }
 }
 
@@ -688,9 +702,9 @@ void createSettingsPage() {
     }
 
     updateSettingsDisplay();
-    lv_label_set_text(settingsItemLabels[4], "同步时间");
-    lv_label_set_text(settingsItemLabels[5], "WiFi传输");
-    lv_label_set_text(settingsItemLabels[6], "闹钟");
+    lv_label_set_text(settingsItemLabels[5], "同步时间");
+    lv_label_set_text(settingsItemLabels[6], "WiFi传输");
+    lv_label_set_text(settingsItemLabels[7], "闹钟");
     updateSettingsHighlight();
 }
 
@@ -855,9 +869,10 @@ bool loadSettings() {
     settingsLockOptionIdx = 2;              // 10分钟
     settingsFontSize = DEFAULT_FONT_SIZE;
     settingsLayoutOptimize = true;
+    settingsFontPath = "";
 
     if (sdMounted) {
-        SDFont::scanAvailableSizes(availableFontSizes);
+        TTFont::scanFonts(availableFonts);
         if (SD_MMC.exists(SETTINGS_PATH)) {
             File f = SD_MMC.open(SETTINGS_PATH, FILE_READ);
             if (f) {
@@ -870,30 +885,29 @@ bool loadSettings() {
                     if (sIdx >= 0 && sIdx < SHUTDOWN_OPTION_COUNT) settingsShutdownOptionIdx = sIdx;
                     if (lIdx >= 0 && lIdx < LOCK_OPTION_COUNT) settingsLockOptionIdx = lIdx;
                     int fs = doc["font_size"] | DEFAULT_FONT_SIZE;
-                    if (fs >= SDFont::MIN_SIZE && fs <= SDFont::MAX_SIZE) settingsFontSize = fs;
+                    if (fs >= TTFont::MIN_SIZE && fs <= TTFont::MAX_SIZE) settingsFontSize = fs;
                     settingsLayoutOptimize = doc["layout_opt"] | true;
+                    const char* fp = doc["font_path"] | "";
+                    if (fp[0] && TTFont::isValidFontFile(fp)) settingsFontPath = fp;
                 }
             }
         }
-        // 若保存的字号文件不存在，退回到 SD 卡上实际存在的最接近字号
-        if (!availableFontSizes.empty()) {
-            bool found = false;
-            for (uint8_t s : availableFontSizes) if (s == settingsFontSize) { found = true; break; }
-            if (!found) {
-                settingsFontSize = availableFontSizes[0];
-                for (uint8_t s : availableFontSizes) {
-                    if (abs((int)s - DEFAULT_FONT_SIZE) < abs((int)settingsFontSize - DEFAULT_FONT_SIZE))
-                        settingsFontSize = s;
+        if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
+        if (!settingsFontPath.isEmpty()) {
+            if (!TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize)) {
+                settingsFontPath = TTFont::defaultFontPath();
+                if (!settingsFontPath.isEmpty()) {
+                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
                 }
             }
         }
-        SDFont::instance().load(settingsFontSize);
     }
 
     settingsAutoShutdownMs = SHUTDOWN_OPTIONS[settingsShutdownOptionIdx];
     settingsAutoLockMs = LOCK_OPTIONS[settingsLockOptionIdx];
-    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms, font=%dpx, layout=%d\n",
-                  settingsAutoShutdownMs, settingsAutoLockMs, settingsFontSize, (int)settingsLayoutOptimize);
+    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms, font=%s %dpx, layout=%d\n",
+                  settingsAutoShutdownMs, settingsAutoLockMs,
+                  settingsFontPath.c_str(), settingsFontSize, (int)settingsLayoutOptimize);
     return true;
 }
 
@@ -905,15 +919,16 @@ void saveSettings() {
     doc["shutdown_idx"] = settingsShutdownOptionIdx;
     doc["lock_idx"] = settingsLockOptionIdx;
     doc["font_size"] = settingsFontSize;
+    doc["font_path"] = settingsFontPath;
     doc["layout_opt"] = settingsLayoutOptimize;
     serializeJson(doc, f);
     f.close();
-    Serial.printf("[SETTINGS] Saved: shutdown=%d, lock=%d, font=%d, layout=%d\n",
-                  settingsShutdownOptionIdx, settingsLockOptionIdx, settingsFontSize,
-                  (int)settingsLayoutOptimize);
+    Serial.printf("[SETTINGS] Saved: shutdown=%d, lock=%d, font=%s %d, layout=%d\n",
+                  settingsShutdownOptionIdx, settingsLockOptionIdx, settingsFontPath.c_str(),
+                  settingsFontSize, (int)settingsLayoutOptimize);
 }
 
-// 递归刷新页面上所有对象的字体指针（字号切换后旧 lv_font_t 已释放）
+// 递归刷新页面上所有对象的字体指针（字体/字号切换后旧 lv_font_t 已释放）
 static void refreshFontRecursive(lv_obj_t* obj) {
     if (!obj) return;
     lv_obj_set_style_text_font(obj, &APP_FONT, 0);
@@ -922,12 +937,7 @@ static void refreshFontRecursive(lv_obj_t* obj) {
     }
 }
 
-void applyFontSize(uint8_t size) {
-    if (size == settingsFontSize && SDFont::instance().isLoaded()) return;
-    if (!SDFont::instance().load(size)) return;
-    settingsFontSize = size;
-    saveSettings();
-
+static void refreshAllFontsAndRelayout() {
     lv_obj_t* roots[] = {
         mainPage, shelfPage, readerPage, menuPage, settingsPage, alarmPage,
         helpPage, bookmarkPage, chapterGroupPage, chapterSelectPage, selectPage,
@@ -949,6 +959,35 @@ void applyFontSize(uint8_t size) {
     if (currentState == STATE_SETTINGS) lv_scr_load(settingsPage);
     lv_refr_now(NULL);
     lvgl_port_force_full_refresh();
+}
+
+bool applyFontFile(const String& path) {
+    if (path.isEmpty() || !TTFont::isValidFontFile(path.c_str())) return false;
+    const String oldPath = settingsFontPath;
+    if (!TTFont::instance().load(path.c_str(), settingsFontSize)) {
+        if (!oldPath.isEmpty()) TTFont::instance().load(oldPath.c_str(), settingsFontSize);
+        return false;
+    }
+    settingsFontPath = path;
+    saveSettings();
+    refreshAllFontsAndRelayout();
+    Serial.printf("[FONT] Loaded %s at %dpx\n", path.c_str(), settingsFontSize);
+    return true;
+}
+
+void applyFontSize(uint8_t size) {
+    if (size < TTFont::MIN_SIZE || size > TTFont::MAX_SIZE) return;
+    if (size == settingsFontSize && TTFont::instance().isLoaded()) return;
+    String path = settingsFontPath.isEmpty() ? TTFont::defaultFontPath() : settingsFontPath;
+    if (path.isEmpty()) return;
+    if (!TTFont::instance().load(path.c_str(), size)) {
+        if (!settingsFontPath.isEmpty()) TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
+        return;
+    }
+    settingsFontPath = path;
+    settingsFontSize = size;
+    saveSettings();
+    refreshAllFontsAndRelayout();
 }
 
 void applyLayoutOptimize(bool on) {
@@ -1030,12 +1069,26 @@ void openOptionModal(ModalAction action) {
         for (int i = 0; i < LOCK_OPTION_COUNT; i++) optionModal.options.push_back(LOCK_OPTION_NAMES[i]);
         optionModal.selected = settingsLockOptionIdx;
         break;
+    case MODAL_FONT_FILE:
+        optionModal.title = "字体文件";
+        for (const String& p : availableFonts) {
+            String fn = p;
+            int slash = fn.lastIndexOf('/');
+            if (slash >= 0) fn = fn.substring(slash + 1);
+            if (fn.length() > 20) fn = fn.substring(0, 20);
+            optionModal.options.push_back(fn);
+        }
+        if (optionModal.options.empty()) optionModal.options.push_back("无字体文件");
+        for (int i = 0; i < (int)availableFonts.size(); i++) {
+            if (availableFonts[i] == settingsFontPath) { optionModal.selected = i; break; }
+        }
+        break;
     case MODAL_FONT_SIZE:
         optionModal.title = "字号选择";
-        for (uint8_t s : availableFontSizes) optionModal.options.push_back(String(s) + "px");
-        for (int i = 0; i < (int)availableFontSizes.size(); i++) {
-            if (availableFontSizes[i] == settingsFontSize) { optionModal.selected = i; break; }
+        for (uint8_t s = TTFont::MIN_SIZE; s <= TTFont::MAX_SIZE; s++) {
+            optionModal.options.push_back(String(s) + "px");
         }
+        optionModal.selected = settingsFontSize - TTFont::MIN_SIZE;
         break;
     case MODAL_LAYOUT_OPT:
         optionModal.title = "排版优化";
@@ -1157,11 +1210,15 @@ void confirmOptionModal() {
         saveSettings();
         updateSettingsDisplay();
         break;
-    case MODAL_FONT_SIZE:
-        if (sel >= 0 && sel < (int)availableFontSizes.size()) {
-            applyFontSize(availableFontSizes[sel]);
+    case MODAL_FONT_FILE:
+        if (sel >= 0 && sel < (int)availableFonts.size()) {
+            applyFontFile(availableFonts[sel]);
             updateSettingsDisplay();
         }
+        break;
+    case MODAL_FONT_SIZE:
+        applyFontSize((uint8_t)(TTFont::MIN_SIZE + sel));
+        updateSettingsDisplay();
         break;
     case MODAL_LAYOUT_OPT:
         applyLayoutOptimize(sel == 0);
@@ -1642,7 +1699,7 @@ void createProvisioningPage() {
     lv_obj_t *title = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
-    lv_label_set_text(title, "WiFi \u914d\u7f51");
+    lv_label_set_text(title, "WiFi Setup");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
 
     lv_obj_t *sep = lv_obj_create(provisioningPage);
@@ -1654,37 +1711,84 @@ void createProvisioningPage() {
     lv_obj_t *line1 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line1, &APP_FONT, 0);
     lv_obj_set_style_text_color(line1, lv_color_black(), 0);
-    lv_label_set_text(line1, "\u70ed\u70b9: ePaper-Config");
-    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, 38);
+    lv_label_set_text(line1, "AP: ePaper-Config");
+    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, 40);
 
     lv_obj_t *line2 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line2, &APP_FONT, 0);
     lv_obj_set_style_text_color(line2, lv_color_black(), 0);
-    lv_label_set_text(line2, "\u65e0\u9700\u5bc6\u7801");
-    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, 60);
+    lv_label_set_text(line2, "No password");
+    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, 62);
 
     lv_obj_t *line3 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line3, &APP_FONT, 0);
     lv_obj_set_style_text_color(line3, lv_color_black(), 0);
-    lv_label_set_text(line3, "\u8bf7\u8fde\u63a5\u70ed\u70b9\u540e");
-    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, 85);
-
-    lv_obj_t *line4 = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(line4, &APP_FONT, 0);
-    lv_obj_set_style_text_color(line4, lv_color_black(), 0);
-    lv_label_set_text(line4, "\u6d4f\u89c8\u5668\u8bbf\u95ee:");
-    lv_obj_align(line4, LV_ALIGN_TOP_MID, 0, 107);
+    lv_label_set_text(line3, "Join AP, then open:");
+    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, 86);
 
     lv_obj_t *ipLine = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(ipLine, &APP_FONT, 0);
     lv_obj_set_style_text_color(ipLine, lv_color_black(), 0);
-    lv_label_set_text(ipLine, "192.168.4.1");
-    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, 129);
+    lv_label_set_text(ipLine, "http://192.168.4.1");
+    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, 108);
 
     lv_obj_t *hint = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(hint, &APP_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
-    lv_label_set_text(hint, "BOOT\u957f\u6309\u9000\u51fa");
+    lv_label_set_text(hint, "Hold BOOT to exit");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+}
+
+// ========== 首次字体引导页面（全英文，仅 ASCII 字体时亦可清晰显示） ==========
+
+void createFontSetupPage() {
+    if (transferPage) {
+        lv_obj_clean(transferPage);
+    } else {
+        transferPage = lv_obj_create(NULL);
+    }
+    lv_obj_set_size(transferPage, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_style_bg_color(transferPage, lv_color_white(), 0);
+    lv_obj_set_style_pad_all(transferPage, 5, 0);
+
+    lv_obj_t *title = lv_label_create(transferPage);
+    lv_obj_set_style_text_font(title, &APP_FONT, 0);
+    lv_obj_set_style_text_color(title, lv_color_black(), 0);
+    lv_label_set_text(title, "Step 2: Font");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+
+    lv_obj_t *sep = lv_obj_create(transferPage);
+    lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
+    lv_obj_set_style_bg_color(sep, lv_color_black(), 0);
+    lv_obj_set_style_border_width(sep, 0, 0);
+    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
+
+    const char* lines[] = {
+        "Upload a .ttf font",
+        "from your phone:",
+        "",
+        "Open in browser:"
+    };
+    const int ys[] = { 40, 60, 80, 100 };
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *lbl = lv_label_create(transferPage);
+        lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+        lv_label_set_text(lbl, lines[i]);
+        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, ys[i]);
+    }
+
+    transferIPLabel = lv_label_create(transferPage);
+    lv_obj_set_style_text_font(transferIPLabel, &APP_FONT, 0);
+    lv_obj_set_style_text_color(transferIPLabel, lv_color_black(), 0);
+    String url = "http://" + wifiAPIP;
+    lv_label_set_text(transferIPLabel, url.c_str());
+    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, 122);
+
+    lv_obj_t *hint = lv_label_create(transferPage);
+    lv_obj_set_style_text_font(hint, &APP_FONT, 0);
+    lv_obj_set_style_text_color(hint, lv_color_black(), 0);
+    lv_label_set_text(hint, "Hold BOOT to exit");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
 }
 
@@ -1758,6 +1862,8 @@ void ensureWebRoutes() {
     server.on("/", HTTP_GET, []() {
         if (currentState == STATE_PROVISIONING) {
             server.send(200, "text/html", PROVISIONING_HTML);
+        } else if (currentState == STATE_FONT_SETUP) {
+            server.send(200, "text/html", FONT_SETUP_HTML);
         } else {
             server.send(200, "text/html", UPLOAD_HTML);
         }
@@ -2109,14 +2215,17 @@ void stopWiFiMode() {
 // startWiFiAPAndWebServer / stopWiFiAPAndWebServer 已由
 // startProvisioningMode / startTransferMode / stopWiFiMode 替代
 
+static String lastUploadFontPath = "";
+static const char* uploadErrorText = "SD write failed";
+static size_t uploadBytesReceived = 0;
+static size_t uploadMaxBytes = 0;
+
 void handleUploadReply() {
-    // 上传完成后，库会自动调用此函数发送最终响应
-    // 通过 server.upload() 可以获取上传的最终状态
     HTTPUpload& upload = server.upload();
     if (upload.status == UPLOAD_FILE_ABORTED) {
         server.send(500, "text/plain", "Upload Aborted");
     } else if (uploadWriteFailed) {
-        server.send(500, "text/plain", "SD write failed");
+        server.send(500, "text/plain", uploadErrorText);
     } else if (upload.totalSize > 0) {
         server.send(200, "text/plain", "OK");
     } else {
@@ -2126,58 +2235,107 @@ void handleUploadReply() {
 
 void handleFileUpload() {
     HTTPUpload& upload = server.upload();
+    const bool fontSetup = (currentState == STATE_FONT_SETUP);
 
     if (upload.status == UPLOAD_FILE_START) {
-        // 仅传输模式允许上传（配网模式 AP 为开放热点，防止未授权上传）
-        if (currentState != STATE_TRANSFER) { uploadWriteFailed = true; return; }
+        // 配网模式 AP 为开放热点，禁止上传；仅传输与首次字体引导允许
+        if (currentState != STATE_TRANSFER && !fontSetup) {
+            uploadWriteFailed = true;
+            uploadErrorText = "Not in transfer mode";
+            return;
+        }
         uploadWriteFailed = false;
+        uploadErrorText = "SD write failed";
         uploadAbort();
-        if (!uploadBeginBuf()) return;
+        if (!uploadBeginBuf()) { uploadWriteFailed = true; return; }
 
         String filename = sanitizeFilename(upload.filename);
         String lowerName = filename;
         lowerName.toLowerCase();
-
         lastUploadBookPath = "";
+        lastUploadFontPath = "";
+        uploadBytesReceived = 0;
+
+        const bool isFont = lowerName.endsWith(".ttf") || lowerName.endsWith(".otf") ||
+                            lowerName.endsWith(".ttc");
+        uploadMaxBytes = isFont ? (24U * 1024U * 1024U) : (32U * 1024U * 1024U);
+        if (filename.isEmpty()) {
+            uploadWriteFailed = true;
+            uploadErrorText = "Empty filename";
+            uploadResetBuf();
+            return;
+        }
+        if (fontSetup && !isFont) {
+            uploadWriteFailed = true;
+            uploadErrorText = "Please upload a TrueType font (.ttf)";
+            uploadResetBuf();
+            return;
+        }
         if (lowerName.endsWith(".txt")) {
             if (!SD_MMC.exists("/book")) SD_MMC.mkdir("/book");
             lastUploadBookPath = uniqueFilePath("/book", filename, ".txt");
             uploadFile = SD_MMC.open(lastUploadBookPath, FILE_WRITE);
         } else if (lowerName.endsWith(".raw")) {
-            // 删除旧的屏保文件，直接覆盖写入新的
             if (SD_MMC.exists("/screensaver.raw")) SD_MMC.remove("/screensaver.raw");
             uploadFile = SD_MMC.open("/screensaver.raw", FILE_WRITE);
         } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
             if (!SD_MMC.exists("/music")) SD_MMC.mkdir("/music");
             uploadFile = SD_MMC.open(uniqueFilePath("/music", filename, ""), FILE_WRITE);
-        } else if (lowerName.endsWith(".sfnt")) {
-            // 外挂字体：严格约定 siyuan_hei_<12..32>.sfnt，同名覆盖更新
-            String fn = String(upload.filename);
-            int slash = fn.lastIndexOf('/');
-            if (slash >= 0) fn = fn.substring(slash + 1);
-            if (!fn.startsWith("siyuan_hei_") || !fn.endsWith(".sfnt")) { uploadResetBuf(); return; }
-            String num = fn.substring(11, fn.length() - 5);
-            int sz = num.toInt();
-            if (sz < SDFont::MIN_SIZE || sz > SDFont::MAX_SIZE || num != String(sz)) {
-                uploadResetBuf(); return;
+        } else if (isFont) {
+            // 通用字体文件：保留原文件名，同名覆盖；大小硬上限 24MB
+            if (upload.totalSize > uploadMaxBytes) {
+                uploadWriteFailed = true;
+                uploadErrorText = "Font file too large (max 24MB)";
+                uploadResetBuf();
+                return;
             }
             if (!SD_MMC.exists("/fonts")) SD_MMC.mkdir("/fonts");
-            String dest = "/fonts/" + fn;
-            if (SD_MMC.exists(dest)) SD_MMC.remove(dest);
-            uploadFile = SD_MMC.open(dest, FILE_WRITE);
+            lastUploadFontPath = String("/fonts/") + filename;
+            if (SD_MMC.exists(lastUploadFontPath)) SD_MMC.remove(lastUploadFontPath);
+            uploadFile = SD_MMC.open(lastUploadFontPath, FILE_WRITE);
         } else {
+            uploadWriteFailed = true;
+            uploadErrorText = "Unsupported file type";
             uploadResetBuf();
             return;
         }
-        if (!uploadFile) uploadResetBuf();
+        if (!uploadFile) { uploadResetBuf(); uploadWriteFailed = true; uploadErrorText = "SD open failed"; }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
+        uploadBytesReceived += upload.currentSize;
+        if (uploadBytesReceived > uploadMaxBytes) {
+            uploadWriteFailed = true;
+            uploadErrorText = "File too large";
+            uploadAbort();
+            return;
+        }
         uploadWriteChunk(upload);
     } else if (upload.status == UPLOAD_FILE_END) {
-        if (uploadFinish()) {
+        if (!uploadFinish()) {
+            if (!lastUploadFontPath.isEmpty()) SD_MMC.remove(lastUploadFontPath);
+        } else if (!lastUploadFontPath.isEmpty()) {
+            String path = lastUploadFontPath;
+            lastUploadFontPath = "";
+            if (!applyFontFile(path)) {
+                uploadWriteFailed = true;
+                uploadErrorText = "Unsupported font: TrueType outlines (.ttf) required";
+                SD_MMC.remove(path);
+                TTFont::scanFonts(availableFonts);
+            } else {
+                TTFont::scanFonts(availableFonts);
+                if (fontSetup) {
+                    // 首次字体引导完成：立即切换为正式传输页/主界面
+                    currentState = STATE_TRANSFER;
+                    createTransferPage();
+                    lv_scr_load(transferPage);
+                    lv_refr_now(NULL);
+                    lvgl_port_force_full_refresh();
+                    Serial.println("[FONT] First-time font setup complete");
+                }
+            }
+        } else {
             String endLower = String(upload.filename);
             endLower.toLowerCase();
             if (endLower.endsWith(".txt")) {
-                // 原文件已按原字节落盘；编码检测/转 UTF-8 全部交由 ESP32-S3 后台处理
                 String uploadedPath = lastUploadBookPath;
                 lastUploadBookPath = "";
                 scanBookshelf();
@@ -2186,12 +2344,11 @@ void handleFileUpload() {
                 hasScreenSaver = true;
             } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
                 musicPlayer.scanFolder("/music");
-            } else if (endLower.endsWith(".sfnt")) {
-                SDFont::scanAvailableSizes(availableFontSizes);
             }
         }
-        // WebServer 库在 UPLOAD_FILE_END 之后自动调用 handleUploadReply 发送响应
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        if (!lastUploadFontPath.isEmpty()) SD_MMC.remove(lastUploadFontPath);
+        lastUploadFontPath = "";
         uploadAbort();
     }
 }

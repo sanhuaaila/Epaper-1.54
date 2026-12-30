@@ -17,9 +17,9 @@
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 
-// UI 字体：运行时从 SD 卡 /fonts/siyuan_hei_<size>.sfnt 加载（不编译进固件）
-// 所有 UI 代码统一通过 APP_FONT 引用；切换字号只需 SDFont::instance().load(size)
-// 字体生成命令见 tools/gen_sd_font.py；LVGL 仅保留最小 ASCII 默认字体用于启动前提示
+// UI 字体：运行时从 SD 卡 /fonts/*.ttf 流式加载（不编译进固件）
+// 所有 UI 代码统一通过 APP_FONT 引用；切换字号/字体只需 TTFont::instance().load(path, size)
+// LVGL 仅保留最小 ASCII 默认字体用于启动前英文提示
 const lv_font_t* appFont();
 #define APP_FONT  (*appFont())
 

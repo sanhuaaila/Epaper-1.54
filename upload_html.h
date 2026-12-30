@@ -75,8 +75,8 @@ input[type="file"]::file-selector-button:focus{outline:none!important;box-shadow
     <div style="margin-top:10px"><button class="btn" id="ub" disabled>⬆️ 上传</button></div>
     <div id="upb" style="display:none;margin:10px 0"><div class="progress"><div class="bar" id="ubar">0%</div></div></div>
     <div style="margin-top:16px;border-top:1px solid #eee;padding-top:12px">
-      <p style="font-size:.82rem;color:#6c757d;margin-bottom:8px">外挂字体（siyuan_hei_14.sfnt 等，12–32px），上传后在「设置 → 字号」中切换</p>
-      <input type="file" id="ffi" accept=".sfnt,.SFNT">
+      <p style="font-size:.82rem;color:#6c757d;margin-bottom:8px">通用字体文件（TrueType 轮廓 .ttf/.otf/.ttc），上传后自动加载；可在「设置 → 字体 / 字号」中切换（12–32px 实时光栅化）</p>
+      <input type="file" id="ffi" accept=".ttf,.TTF,.otf,.OTF,.ttc,.TTC">
       <div style="margin-top:10px"><button class="btn" id="fub" disabled>⬆️ 上传字体</button></div>
     </div>
   </div>
@@ -175,12 +175,12 @@ fub.onclick=async()=>{
   const file=ffi.files[0];
   if(!file)return;
   fub.disabled=true;
-  lg('🔤 上传外挂字体: '+file.name+' ('+file.size+' 字节)');
+  lg('🔤 上传通用字体: '+file.name+' ('+file.size+' 字节)');
   try{
     const fd=new FormData();fd.append('file',file);
     const x=new XMLHttpRequest();x.open('POST','/upload');
-    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
-    lg('✅ 字体上传完成，可在「设置 → 字号」中选择新字号')
+    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj(x.responseText||'字体解析失败，请确认是 TrueType 轮廓 .ttf 文件');x.onerror=()=>rj('网络错误');x.send(fd)})
+    lg('✅ 字体已上传并自动加载，可在「设置 → 字体 / 字号」中切换')
   }catch(e){lg('❌ 字体上传: '+(e&&e.message?e.message:e),true)}
   fub.disabled=false
 }

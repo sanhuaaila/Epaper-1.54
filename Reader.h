@@ -126,7 +126,14 @@ private:
     CachedPage curPage;
     CachedPage nextPageCache;
     bool hasNextCache = false;
-    std::vector<CachedPage, PSRAMAllocator<CachedPage>> prevBatch;
+
+    // 有界页起点历史（固定 64 项，约 512B）：正向翻页压栈，反向精确弹栈重排；
+    // 栈空时从章首按同一 preparePage 递推重建，避免任何行网格假设或预测估算。
+    static constexpr int PAGE_HISTORY_CAP = 64;
+    struct PageMark { uint32_t start; uint32_t chapter; };
+    PageMark pageHistory[PAGE_HISTORY_CAP];
+    int pageHistoryCount = 0;
+    void pushPageHistory(uint32_t start, uint32_t chapter);
 
     // ========== 路径与进度 ==========
     String cacheDirPath() const;
