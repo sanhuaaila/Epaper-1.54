@@ -7,6 +7,7 @@
 ## 目录
 
 - [硬件平台](#硬件平台)
+- [硬件配置与移植](#硬件配置与移植)
 - [功能概览](#功能概览)
 - [离线构建指南](#离线构建指南)
 - [文件结构](#文件结构)
@@ -30,13 +31,39 @@
 | 项目 | 规格 |
 |------|------|
 | MCU | ESP32-S3 (240MHz, 16MB Flash, OPI PSRAM) |
-| 屏幕 | 墨水屏 (SPI, SSD1681 驱动) |
-| 存储 | SD 卡 (SDMMC 1-bit 模式) |
-| 音频 | ES8311 Codec (I2S) |
+| 屏幕 | 墨水屏 (SPI, SSD1680/SSD1681 系列驱动, 200×200, 1bpp) |
+| 存储 | SD 卡 (SDMMC 1-bit 模式, 20MHz) |
+| 音频 | ES8311 Codec (I2S) + 功放 |
 | 电源 | 锂电池 + ADC 电量检测 |
 | 按键 | PWR (GPIO18) + BOOT (GPIO0) |
 
-所有引脚和外设配置集中在 [`pins_config.h`](./pins_config.h)，换板子或换屏幕只需修改该文件。屏幕分辨率和 UI 布局参数在 [`user_config.h`](./user_config.h) 中配置。
+**所有引脚定位、硬件参数与 SD 卡目录布局集中在唯一配置文件 [`pins_config.h`](./pins_config.h)**；换板子、换屏幕或换 SD 目录只需修改这一个文件。[`user_config.h`](./user_config.h) 仅保存软件业务参数，其布局基准全部从屏幕尺寸与运行时字体真实行高派生。
+
+---
+
+## 硬件配置与移植
+
+[`pins_config.h`](./pins_config.h) 是**唯一硬件配置文件**，兼容 C / C++ / 宿主测试（固件编译时使用 ESP-IDF 枚举，宿主测试给出等价数值），覆盖以下全部内容：
+
+| 配置段 | 内容 |
+|--------|------|
+| 板型 | `BOARD_PROFILE_NAME`、`BOARD_CHIP`、`BOARD_CPU_MHZ` |
+| 屏幕 | 驱动型号、`EPD_WIDTH/HEIGHT`、`EPD_BPP`、SPI 主机与 6 根信号线、SPI 时钟、BUSY 有效电平、帧缓冲位置 |
+| 电源 | `EPD_PWR_PIN` / `AUDIO_PWR_PIN` / `VBAT_PWR_PIN` 及各自有效电平、上电延时 |
+| 按键 | PWR/BOOT 引脚、有效电平、长按/双击/消抖/采样周期、深度睡眠唤醒极性 |
+| SD 卡 | `SDMMC_CLK/CMD/D0..D3`、挂载点、1-bit 模式、频率、所有目录与文件路径、默认字体路径 |
+| 电池 ADC | ADC 单元/通道/衰减/位宽、分压比、过采样次数、电量变化阈值、放电曲线表 |
+| I2C | 端口、SDA/SCL、毛刺滤波、内部上拉 |
+| 音频 | Codec 型号、I2S 五线引脚、功放引脚与增益、MCLK 开关 |
+| 系统 | CPU 高/低/锁屏频率、串口波特率、配网 AP 名称与 IP |
+
+音频 Codec 的板级配置文本 [`src/codec_board/board_cfg.h`](./src/codec_board/board_cfg.h) 由本文件宏字符串化自动生成，不存在第二套引脚定义；`i2c_bsp.c`、`audio_bsp.c`、`board_power_bsp.cpp`、`lvgl_port.cpp`、SD 挂载与各业务模块均只引用配置宏。
+
+### 去硬编码原则与必要常量
+
+- **真实测量派生**：阅读器行宽/行高/页容量由 `lv_font_t` 与实际屏幕尺寸逐字实测；UI 标题、分割线、列表起点、行距、可见项数、页脚、进度条与时间标签均由 `APP_FONT.line_height` 与 `SCREEN_WIDTH/HEIGHT` 派生（见 [`user_config.h`](./user_config.h)），任意字号/屏幕下不重叠、不溢出；帮助页等长内容页采用垂直滚动。
+- **必要硬编码**：墨水屏控制器命令字节与 LUT 波形表、TrueType/UTF/MP3/WAV 文件协议字段与魔数、编码查表、索引记录头与校验常数、器件初始化时序等属于**协议与器件事实**，不可由运行时测量推导，故保留在各自驱动/引擎内部。
+- 业务阈值（7 档字号、音量步进、超时、书签/书架上限、NTP 服务器与时区）统一在 [`user_config.h`](./user_config.h) 中调整。
 
 ---
 
@@ -112,14 +139,14 @@ EPaper_Clock/
 ├── text_encoding_tables.h    # GBK / Big5 / GB18030 精确查表（离线生成并穷举校验）
 ├── music_player.h / .cpp     # MP3/WAV 播放器（FreeRTOS 任务）
 ├── board_power_bsp.h / .cpp  # 电源管理、电池 ADC、深度/轻度休眠
-├── epaper_driver_bsp.h / .cpp# SSD1681 墨水屏 SPI 驱动（全刷/局部刷新）
+├── epaper_driver_bsp.h / .cpp# SSD1680/SSD1681 墨水屏 SPI 驱动（全刷/局部刷新）
 ├── lvgl_port.h / .cpp        # LVGL 移植层、显示缓冲区
-├── audio_bsp.h / .c          # ES8311 音频 Codec 初始化
-├── i2c_bsp.h / .c            # I2C 总线初始化
+├── audio_bsp.h / .c          # ES8311 音频 Codec 初始化（板型来自 pins_config.h）
+├── i2c_bsp.h / .c            # I2C 总线初始化（引脚来自 pins_config.h）
 ├── TTFont.h / .cpp           # SD 卡通用 TrueType 流式字体加载器（sfnt/cmap/hmtx/glyf + LVGL 回调 + 固定缓存）
 ├── lv_conf.h                 # LVGL 8.4 配置（1-bit 色深、PSRAM 分配器、仅最小 ASCII 内置字体）
-├── user_config.h             # UI 布局、阈值等软件配置（字体运行时由 appFont() 提供）
-├── pins_config.h             # GPIO、外设、屏幕尺寸等硬件配置
+├── user_config.h             # 软件业务参数；UI 布局由屏幕尺寸与字体实测行高派生
+├── pins_config.h             # 唯一硬件配置：全部引脚、屏幕、SD、I2C/I2S、电源、按键、ADC
 ├── sd_fonts/                 # SD 卡通用字体文件（拷贝到 /fonts/ 下）
 │   └── NotoSansSC-Regular.ttf
 ├── provisioning_html.h       # 首次启动全英文 WiFi 配网 + 字体上传引导 Web 页面

@@ -1,4 +1,5 @@
 #include "audio_bsp.h"
+#include "pins_config.h"
 #include "src/codec_board/codec_board.h"
 #include "src/codec_board/codec_init.h"
 #include "src/esp_codec_dev/include/esp_codec_dev.h"
@@ -8,8 +9,8 @@
 static esp_codec_dev_handle_t playback = NULL;
 
 void audio_bsp_init(void) {
-    printf("[AUDIO] init: board type S3_ePaper_1_54\n");
-    set_codec_board_type("S3_ePaper_1_54");
+    printf("[AUDIO] init: board type %s\n", BOARD_PROFILE_NAME);
+    set_codec_board_type(BOARD_PROFILE_NAME);
 
     codec_init_cfg_t codec_cfg = {
         .in_mode = CODEC_I2S_MODE_STD,

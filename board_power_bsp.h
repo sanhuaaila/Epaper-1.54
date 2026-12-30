@@ -11,6 +11,9 @@ private:
     const uint8_t epd_power_pin;
     const uint8_t audio_power_pin;
     const uint8_t vbat_power_pin;
+    const uint8_t epd_active_level;
+    const uint8_t audio_active_level;
+    const uint8_t vbat_active_level;
 
     adc_oneshot_unit_handle_t adc_handle;
     adc_cali_handle_t adc_cali_handle;
@@ -24,7 +27,9 @@ private:
     uint8_t voltageToPercent(float voltage); // 锂电池放电曲线百分比
 
 public:
-    board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_power_pin, uint8_t _vbat_power_pin);
+    board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_power_pin, uint8_t _vbat_power_pin,
+                      uint8_t _epd_active_level = 0, uint8_t _audio_active_level = 0,
+                      uint8_t _vbat_active_level = 1);
     ~board_power_bsp_t();
 
     void POWER_EPD_ON();

@@ -339,7 +339,7 @@ void MusicPlayer::playbackTask() {
             char nameBuf[MUSIC_INDEX_NAME_LEN + 1];
             uint8_t fmt = MUSIC_INDEX_FMT_WAV;
             if (getIndexEntry(currentIndex, fmt, nameBuf, sizeof(nameBuf))) {
-                String path = String("/music/") + String(nameBuf);
+                String path = String(SD_DIR_MUSIC) + "/" + String(nameBuf);
                 bool isMp3 = (fmt == MUSIC_INDEX_FMT_MP3);
                 Serial.printf("[MUSIC] task: opening '%s' (mp3=%d)\n", path.c_str(), isMp3);
                 File file = SD_MMC.open(path.c_str(), FILE_READ);

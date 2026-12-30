@@ -27,7 +27,9 @@
 class ButtonHandler {
 public:
     // doubleClickMs: 释放后等待双击的窗口
-    ButtonHandler(uint8_t pin, bool activeLow, uint16_t longPressMs = 400, uint16_t doubleClickMs = 100)
+    ButtonHandler(uint8_t pin, bool activeLow,
+                  uint16_t longPressMs = BUTTON_LONG_PRESS_MS,
+                  uint16_t doubleClickMs = BUTTON_DOUBLE_CLICK_MS)
         : _pin(pin), _activeLow(activeLow), _longPressMs(longPressMs), _doubleClickMs(doubleClickMs),
           _state(IDLE), _counter(0),
           _pressTime(0), _firstPressTime(0), _longFired(false),
@@ -119,7 +121,7 @@ public:
     }
 
 private:
-    static const uint8_t CONFIRM_COUNT = 3;
+    static const uint8_t CONFIRM_COUNT = BUTTON_DEBOUNCE_COUNT;
     enum State { IDLE, DEBOUNCE_PRESS, PRESSED, DEBOUNCE_RELEASE, WAIT_RELEASE };
 
     uint8_t _pin;
@@ -144,8 +146,10 @@ lv_obj_t *timeLabel = NULL;    // 主页时间显示 (HH:MM:SS)
 lv_obj_t *dateLabel = NULL;    // 主页日期显示 (YYYY年MM月DD日 周X)
 lv_obj_t *hintLabel = NULL;    // 主页提示信息 (未配网提示 / 操作提示)
 
-ButtonHandler btnPwr(BUTTON_PWR, true, 400, 100);
-ButtonHandler btnBoot(BUTTON_BOOT, true, 500, 100);
+ButtonHandler btnPwr(BUTTON_PWR, (BUTTON_ACTIVE_LEVEL == 0),
+                     BUTTON_LONG_PRESS_MS, BUTTON_DOUBLE_CLICK_MS);
+ButtonHandler btnBoot(BUTTON_BOOT, (BUTTON_ACTIVE_LEVEL == 0),
+                      BUTTON_BOOT_LONG_PRESS_MS, BUTTON_DOUBLE_CLICK_MS);
 
 // 启动完成标志：setup() 跑完、主页加载好之后再置 true，此前定时器不采样按键
 bool g_bootComplete = false;
@@ -266,7 +270,7 @@ static void setPowerMode(bool highPerf) {
 static bool ntpSyncAndWait(unsigned long waitMs) {
     // CST-8 = 中国标准时间 (UTC+8)
     // NTP 服务器: 阿里云、腾讯云、pool.ntp.org
-    configTzTime("CST-8", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org");
+    configTzTime(NTP_TIMEZONE, NTP_SERVERS);
 
     struct tm timeinfo;
     unsigned long start = millis();
@@ -460,7 +464,7 @@ void stopAlarmSound() {
 }
 
 void setup() {
-    Serial.begin(115200);
+    Serial.begin(SERIAL_BAUD_RATE);
     delay(100);
     delay(500);
 
@@ -481,14 +485,14 @@ void setup() {
     btnPwr.init();
     btnBoot.init();
 
-    // 启动硬件定时器：每 2ms 采样按键（独立于主循环，不受 EPD 阻塞影响）
+    // 启动硬件定时器：按配置周期采样按键（独立于主循环，不受 EPD 阻塞影响）
     {
         const esp_timer_create_args_t args = {
             .callback = &btnTimerCb,
             .name = "btn_tick"
         };
         esp_timer_create(&args, &btnTimerHandle);
-        esp_timer_start_periodic(btnTimerHandle, 2000);  // 2ms = 2000us
+        esp_timer_start_periodic(btnTimerHandle, BUTTON_TICK_PERIOD_US);
     }
 
     lvgl_port_init();
@@ -497,12 +501,12 @@ void setup() {
     // 先挂载 SD 并加载外挂字体，之后所有 UI 均使用 &APP_FONT
     sdMounted = mountSDCard();
     if (sdMounted) {
-        if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
+        if (!SD_MMC.exists(SD_DIR_CACHE)) SD_MMC.mkdir(SD_DIR_CACHE);
         loadWiFiConfig();
         loadSettings();   // 内含 TTFont::scanAvailableSizes 与 TTFont::instance().load
         loadAlarm();
         scanBookshelf();
-        hasScreenSaver = SD_MMC.exists("/screensaver.raw");
+        hasScreenSaver = SD_MMC.exists(SD_FILE_SCREENSAVER);
     } else {
         hasScreenSaver = false;
     }
@@ -519,13 +523,13 @@ void setup() {
 
     // 音频电源和 Codec 延迟到首次进入音乐界面时初始化（避免电池供电时电流冲击）
     if (sdMounted) {
-        musicPlayer.scanFolder("/music");
+        musicPlayer.scanFolder(SD_DIR_MUSIC);
         loadMusicCache();
     }
 
     // 始终先配置时区，恢复深度睡眠期间 RTC 保存的时间
     // （configTzTime 会设置时区并启动 SNTP，即使无网络 getLocalTime 也能返回 RTC 时间）
-    configTzTime("CST-8", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org");
+    configTzTime(NTP_TIMEZONE, NTP_SERVERS);
 
     // 已配网时静默连接 WiFi 同步 NTP 时间（失败不提示，RTC 时间仍可用）
     if (wifiConfigLoaded) {
@@ -995,7 +999,7 @@ static void handlePwrLongPress() {
             // 音乐 → 直接进入音乐列表
             ensureAudioInit();
             currentState = STATE_MUSIC_LIST;
-            musicPlayer.scanFolder("/music");
+            musicPlayer.scanFolder(SD_DIR_MUSIC);
             loadMusicCache();
             createMusicListPage();
             lv_scr_load(musicListPage);
@@ -1034,7 +1038,7 @@ static void handlePwrLongPress() {
                 lv_obj_set_style_text_font(connTitle, &APP_FONT, 0);
                 lv_obj_set_style_text_color(connTitle, lv_color_black(), 0);
                 lv_label_set_text(connTitle, "WiFi \u8fde\u63a5\u4e2d");
-                lv_obj_align(connTitle, LV_ALIGN_TOP_MID, 0, 5);
+                lv_obj_align(connTitle, LV_ALIGN_TOP_MID, 0, TITLE_Y);
                 lv_obj_t *connSep = lv_obj_create(connPage);
                 lv_obj_set_size(connSep, SEPARATOR_W, SEPARATOR_H);
                 lv_obj_set_style_bg_color(connSep, lv_color_black(), 0);
@@ -1044,12 +1048,12 @@ static void handlePwrLongPress() {
                 lv_obj_set_style_text_font(connSSID, &APP_FONT, 0);
                 lv_obj_set_style_text_color(connSSID, lv_color_black(), 0);
                 lv_label_set_text(connSSID, wifiConfigSSID.c_str());
-                lv_obj_align(connSSID, LV_ALIGN_CENTER, 0, -10);
+                lv_obj_align(connSSID, LV_ALIGN_CENTER, 0, -LIST_LINE_H / 2);
                 lv_obj_t *connWait = lv_label_create(connPage);
                 lv_obj_set_style_text_font(connWait, &APP_FONT, 0);
                 lv_obj_set_style_text_color(connWait, lv_color_black(), 0);
                 lv_label_set_text(connWait, "\u8bf7\u7a0d\u5019...");
-                lv_obj_align(connWait, LV_ALIGN_CENTER, 0, 15);
+                lv_obj_align(connWait, LV_ALIGN_CENTER, 0, LIST_LINE_H / 2);
                 lv_scr_load(connPage);
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
@@ -1637,19 +1641,19 @@ bool mountSDCard() {
     if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
         return false;
     }
-    // 1-bit 模式（该硬件只接 D0/CLK/CMD 三线），固定 20MHz 单次初始化
-    return SD_MMC.begin("/sdcard", true, false, 20000);
+    // 引脚、1-bit 模式、挂载点与频率全部来自 pins_config.h
+    return SD_MMC.begin(SD_MOUNT_POINT, SD_MODE_1BIT, false, SD_FREQ_MHZ * 1000);
 }
 
 void scanBookshelf() {
     bookList.clear();
     if (!sdMounted) return;
 
-    File root = SD_MMC.open("/book");
+    File root = SD_MMC.open(SD_DIR_BOOK);
     if (!root || !root.isDirectory()) {
         if (root) root.close();
-        if (!SD_MMC.mkdir("/book")) return;
-        root = SD_MMC.open("/book");
+        if (!SD_MMC.mkdir(SD_DIR_BOOK)) return;
+        root = SD_MMC.open(SD_DIR_BOOK);
         if (!root) return;
     }
 
@@ -1662,7 +1666,7 @@ void scanBookshelf() {
             if (lower.endsWith(".txt")) {
                 BookInfo book;
                 book.name = name;
-                book.path = String("/book/") + name;
+                book.path = String(SD_DIR_BOOK) + "/" + name;
                 bookList.push_back(book);
                 if ((int)bookList.size() >= MAX_BOOKSHELF) {
                     entry.close();

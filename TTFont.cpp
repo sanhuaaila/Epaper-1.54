@@ -127,7 +127,7 @@ bool TTFont::isValidFontFile(const char* path) {
 
 bool TTFont::scanFonts(std::vector<String>& paths) {
     paths.clear();
-    File root = SD_MMC.open("/fonts");
+    File root = SD_MMC.open(SD_DIR_FONTS);
     if (!root || !root.isDirectory()) {
         if (root) root.close();
         return false;
@@ -139,7 +139,7 @@ bool TTFont::scanFonts(std::vector<String>& paths) {
             String lower = name;
             lower.toLowerCase();
             if (lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")) {
-                String full = String("/fonts/") + name;
+                String full = String(SD_DIR_FONTS) + "/" + name;
                 if (isValidFontFile(full.c_str())) paths.push_back(full);
             }
         }
@@ -152,7 +152,7 @@ bool TTFont::scanFonts(std::vector<String>& paths) {
 }
 
 String TTFont::defaultFontPath() {
-    const char* preferred = "/fonts/NotoSansSC-Regular.ttf";
+    const char* preferred = SD_DEFAULT_FONT;
     if (isValidFontFile(preferred)) return String(preferred);
     std::vector<String> paths;
     if (scanFonts(paths)) return paths[0];

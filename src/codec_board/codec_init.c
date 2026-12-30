@@ -11,6 +11,7 @@
 #include "../esp_codec_dev/include/esp_codec_dev_os.h"
 #include "codec_board.h"
 #include "codec_init.h"
+#include "pins_config.h"
 #include "esp_log.h"
 #include "dummy_codec.h"
 #include "driver/i2c_master.h"
@@ -665,7 +666,7 @@ int mount_sdcard(void)
 #endif
 
     printf("use %d %d %d %d\n", cfg.d0, cfg.d1, cfg.d2, cfg.d3);
-    return esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot_config, &mount_config, &card);
+    return esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &card);
 #else
     return -1;
 #endif
@@ -679,7 +680,7 @@ void *get_sdcard_handle(void)
 void unmount_sdcard(void)
 {
     if (card) {
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, card);
         card = NULL;
     }
 }

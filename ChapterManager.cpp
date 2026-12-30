@@ -655,7 +655,7 @@ void ChapterManager::closeIndex() {
 
 String ChapterManager::deriveCachePath(const String& bookPath) {
     if (bookPath.isEmpty()) return "";
-    return "/cache/" + Reader::getBookBaseName(bookPath) + "/";
+    return String(SD_DIR_CACHE) + "/" + Reader::getBookBaseName(bookPath) + "/";
 }
 
 String ChapterManager::indexFilePath(const String& bookPath) {

@@ -8,12 +8,30 @@
 #define SCREEN_WIDTH   EPD_WIDTH
 #define SCREEN_HEIGHT  EPD_HEIGHT
 
-// 布局边距
+// 布局边距（阅读器与 UI 共用）
 #define LEFT_MARGIN    5
 #define RIGHT_MARGIN   5
 #define TOP_MARGIN     5
 #define BOTTOM_MARGIN  5
 // 字体行高自动从 APP_FONT.line_height 读取，无需手动配置
+
+// ============================================================
+// 布局基准：全部由屏幕尺寸与运行时字体真实行高派生，不写死像素坐标
+// ============================================================
+#define PAGE_PAD            LEFT_MARGIN
+#define TITLE_Y             PAGE_PAD
+#define TITLE_H             (APP_FONT.line_height)
+#define SEPARATOR_W         (SCREEN_WIDTH - 2 * PAGE_PAD)
+#define SEPARATOR_H         2
+#define SEPARATOR_Y         (TITLE_Y + TITLE_H)
+#define LIST_TOP_Y          (SEPARATOR_Y + SEPARATOR_H + PAGE_PAD)
+#define LIST_LINE_H         (APP_FONT.line_height)
+#define LIST_X              (2 * PAGE_PAD)
+#define LIST_W              (SCREEN_WIDTH - 2 * PAGE_PAD)
+#define LIST_VISIBLE_ITEMS  ((SCREEN_HEIGHT - LIST_TOP_Y - BOTTOM_MARGIN) / LIST_LINE_H)
+#define LIST_LABEL_MAX      16   // 静态数组编译期上限（必要：C++ 数组大小须为常量）
+#define FOOTER_MARGIN       BOTTOM_MARGIN
+#define FOOTER_Y            (SCREEN_HEIGHT - BOTTOM_MARGIN - LIST_LINE_H)
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 
@@ -27,27 +45,6 @@ const lv_font_t* appFont();
 #define FONT_SIZE_LEVEL_COUNT 7
 #define FONT_SIZE_LEVELS      { 14, 17, 20, 23, 26, 29, 32 }
 #define DEFAULT_FONT_SIZE     17
-
-// ========== 列表 / 分页布局参数 ==========
-// 列表行高：从字体 line_height 派生，换字体自动适配
-#define LIST_LINE_H        (APP_FONT.line_height)
-// 列表起始 Y 坐标（标题 + 分割线之下）
-#define LIST_TOP_Y         35
-// 列表可见项数：基于屏幕高度、列表起始 Y、行高自动计算
-#define LIST_VISIBLE_ITEMS ((SCREEN_HEIGHT - LIST_TOP_Y - BOTTOM_MARGIN) / LIST_LINE_H)
-// 列表 label 数组上限（静态数组大小，需覆盖最大可能屏幕的可见项数）
-// 200px 屏幕: (200-35-5)/31=5, 400px 屏幕: (400-35-5)/31=11
-#define LIST_LABEL_MAX     16
-
-// ========== 通用页面布局 ==========
-// 页面通用 padding
-#define PAGE_PAD           5
-// 标题 Y 坐标
-#define TITLE_Y            5
-// 分割线
-#define SEPARATOR_W        (SCREEN_WIDTH - 20)
-#define SEPARATOR_H        2
-#define SEPARATOR_Y        28
 
 // ========== 章节分组 ==========
 // 每组章节数（章节分组页和章节选择页共用）
@@ -64,20 +61,20 @@ const lv_font_t* appFont();
 #define VOLUME_STEP        10
 #define VOLUME_MAX         100
 #define VOLUME_MIN         0
-// 进度条布局
-#define MUSIC_BAR_Y        125
+// 进度条布局：由屏幕高度与字体行高派生，避免大字号重叠
 #define MUSIC_BAR_H        6
-// 曲名 label 高度（3 行）
+#define MUSIC_BAR_Y        (SCREEN_HEIGHT - BOTTOM_MARGIN - MUSIC_BAR_H - LIST_LINE_H - PAGE_PAD)
+#define MUSIC_TIME_Y       (MUSIC_BAR_Y + MUSIC_BAR_H + PAGE_PAD)
+// 曲名 label 行数（基于字体行高自动计算）
 #define MUSIC_NAME_LINES   3
 
-// ========== 系统参数 ==========
-// 自动锁屏超时（毫秒）
+// ========== 系统参数（CPU 频率、串口等硬件参数在 pins_config.h） ==========
 #define AUTO_LOCK_MS       600000
-// CPU 频率（MHz）
-#define CPU_FREQ_HIGH_MHZ  240
-#define CPU_FREQ_LOW_MHZ   80
-// 默认音量
 #define DEFAULT_VOLUME     80
+#define NTP_TIMEZONE       "CST-8"
+#define NTP_SERVERS        "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"
+#define WIFI_CONNECT_TIMEOUT_MS  15000
+#define NTP_RESYNC_INTERVAL_MS   86400000UL
 
 // ========== 业务限制 ==========
 // 书签最大数量

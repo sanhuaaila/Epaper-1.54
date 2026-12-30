@@ -13,10 +13,15 @@
 #include "board_power_bsp.h"
 #include "user_config.h"
 
-board_power_bsp_t::board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_power_pin, uint8_t _vbat_power_pin) :
+board_power_bsp_t::board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_power_pin, uint8_t _vbat_power_pin,
+                                     uint8_t _epd_active_level, uint8_t _audio_active_level,
+                                     uint8_t _vbat_active_level) :
     epd_power_pin(_epd_power_pin),
     audio_power_pin(_audio_power_pin),
     vbat_power_pin(_vbat_power_pin),
+    epd_active_level(_epd_active_level),
+    audio_active_level(_audio_active_level),
+    vbat_active_level(_vbat_active_level),
     adc_handle(nullptr),
     adc_cali_handle(nullptr),
     lastVoltage(0.0f),
@@ -49,28 +54,28 @@ board_power_bsp_t::~board_power_bsp_t() {
 }
 
 void board_power_bsp_t::POWER_EPD_ON() {
-    gpio_set_level((gpio_num_t)epd_power_pin, 0);
-    vTaskDelay(pdMS_TO_TICKS(200));
+    gpio_set_level((gpio_num_t)epd_power_pin, epd_active_level);
+    vTaskDelay(pdMS_TO_TICKS(EPD_POWER_ON_DELAY_MS));
 }
 
 void board_power_bsp_t::POWER_EPD_OFF() {
-    gpio_set_level((gpio_num_t)epd_power_pin, 1);
+    gpio_set_level((gpio_num_t)epd_power_pin, !epd_active_level);
 }
 
 void board_power_bsp_t::POWER_Audio_ON() {
-    gpio_set_level((gpio_num_t)audio_power_pin, 0);
+    gpio_set_level((gpio_num_t)audio_power_pin, audio_active_level);
 }
 
 void board_power_bsp_t::POWER_Audio_OFF() {
-    gpio_set_level((gpio_num_t)audio_power_pin, 1);
+    gpio_set_level((gpio_num_t)audio_power_pin, !audio_active_level);
 }
 
 void board_power_bsp_t::VBAT_POWER_ON() {
-    gpio_set_level((gpio_num_t)vbat_power_pin, 1);
+    gpio_set_level((gpio_num_t)vbat_power_pin, vbat_active_level);
 }
 
 void board_power_bsp_t::VBAT_POWER_OFF() {
-    gpio_set_level((gpio_num_t)vbat_power_pin, 0);
+    gpio_set_level((gpio_num_t)vbat_power_pin, !vbat_active_level);
 }
 
 void board_power_bsp_t::initADC() {
@@ -100,19 +105,18 @@ void board_power_bsp_t::initADC() {
     }
 }
 
-// 硬件过采样：8 次 ADC 采样取平均，抑制单次读数噪声
+// 硬件过采样：BAT_ADC_SAMPLES 次 ADC 采样取平均，抑制单次读数噪声
 bool board_power_bsp_t::readAverageVoltage(float &outVoltage) {
-    const int SAMPLES = 8;
     int64_t sum_raw = 0;
     int valid_samples = 0;
 
-    for (int i = 0; i < SAMPLES; i++) {
+    for (int i = 0; i < BAT_ADC_SAMPLES; i++) {
         int raw_value = 0;
         if (adc_oneshot_read(adc_handle, BAT_ADC_CHANNEL, &raw_value) == ESP_OK) {
             sum_raw += raw_value;
             valid_samples++;
         }
-        delay(1);
+        delay(BAT_ADC_SAMPLE_DELAY_MS);
     }
     if (valid_samples == 0) return false;
 
@@ -132,21 +136,13 @@ float board_power_bsp_t::getBatteryVoltage() {
     return lastVoltage;
 }
 
-// 锂电池放电曲线查表法，针对 3.7V 锂电池、分压比 2.0
+// 锂电池放电曲线查表法（电池参数与曲线定义在 pins_config.h）
 uint8_t board_power_bsp_t::voltageToPercent(float voltage) {
-    if (voltage <= 3.10f) return 0;
-    if (voltage >= 4.05f) return 100;
+    if (voltage <= BAT_VOLTAGE_MIN) return 0;
+    if (voltage >= BAT_VOLTAGE_MAX) return 100;
 
     struct { float volt; uint8_t pct; } const table[] = {
-        {4.05f, 100},
-        {3.95f, 90},
-        {3.85f, 75},
-        {3.78f, 55},
-        {3.70f, 35},
-        {3.62f, 20},
-        {3.50f, 10},
-        {3.30f, 3},
-        {3.10f, 0},
+        BATTERY_VOLTAGE_CURVE,
     };
 
     const int tableSize = sizeof(table) / sizeof(table[0]);
@@ -163,8 +159,8 @@ uint8_t board_power_bsp_t::voltageToPercent(float voltage) {
 
 uint8_t board_power_bsp_t::getBatteryPercent() {
     uint8_t percent = voltageToPercent(getBatteryVoltage());
-    // 百分比变化 ≥ 3% 才更新显示，避免 EPD 频繁刷新与读数跳变
-    if (!hasDisplayPercent || abs((int)percent - (int)displayPercent) >= 3) {
+    // 百分比变化达到配置阈值才更新显示，避免 EPD 频繁刷新与读数跳变
+    if (!hasDisplayPercent || abs((int)percent - (int)displayPercent) >= BAT_DISPLAY_DELTA_PCT) {
         displayPercent = percent;
         hasDisplayPercent = true;
     }
@@ -178,7 +174,8 @@ void board_power_bsp_t::EnableDeepLowPowerMode() {
 
     // BUTTON_BOOT (GPIO0) 是 strapping 引脚，不能作为 Deep Sleep 唤醒源
     const uint64_t ext_wakeup_mask = (1ULL << BUTTON_PWR);
-    esp_sleep_enable_ext1_wakeup_io(ext_wakeup_mask, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_sleep_enable_ext1_wakeup_io(ext_wakeup_mask,
+        BUTTON_WAKEUP_ACTIVE_LOW ? ESP_EXT1_WAKEUP_ANY_LOW : ESP_EXT1_WAKEUP_ANY_HIGH);
     esp_sleep_pd_config(ESP_PD_DOMAIN_MAX, ESP_PD_OPTION_AUTO);
 
     rtc_gpio_init((gpio_num_t)BUTTON_PWR);
@@ -191,6 +188,6 @@ void board_power_bsp_t::EnableDeepLowPowerMode() {
 }
 
 void board_power_bsp_t::EnterLowPowerMode() {
-    // 锁屏低功耗：CPU 降至 20MHz，保持主循环运行以检测按键（OneButton 依赖 tick()）
-    setCpuFrequencyMhz(20);
+    // 锁屏低功耗：CPU 降至配置频率，保持主循环运行以检测按键
+    setCpuFrequencyMhz(CPU_FREQ_LOCK_MHZ);
 }

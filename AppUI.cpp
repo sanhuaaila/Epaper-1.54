@@ -117,7 +117,7 @@ bool wifiConfigLoaded = false;
 volatile WiFiConnState connState = WCONN_IDLE;
 String connLanIP = "";
 static unsigned long connStartTime = 0;
-#define WIFI_CONFIG_PATH "/wifi_config.json"
+#define WIFI_CONFIG_PATH SD_FILE_WIFI
 static bool webRoutesRegistered = false;
 // 配网成功后延迟关闭 AP（让手机有时间读到成功消息）
 unsigned long apShutdownPendingTime = 0;
@@ -219,9 +219,8 @@ int alarmHour = 7;
 int alarmMinute = 0;
 time_t alarmLastFiredEpoch = 0;
 static lv_obj_t *alarmItemLabels[ALARM_ITEM_COUNT] = {NULL, NULL, NULL};
-#define ALARM_PATH "/alarm.json"
-
-#define SETTINGS_PATH "/settings.json"
+#define ALARM_PATH    SD_FILE_ALARM
+#define SETTINGS_PATH SD_FILE_SETTINGS
 
 // 记录加载书签时对应的书籍路径，用于书签页预览，避免 currentBookPath 中途被覆盖导致预览错书
 static String bookmarkBookPath = "";
@@ -233,7 +232,7 @@ void loadScreenSaver() {
     // 否则自动锁屏继续触发但 EPD_DisplayPart 未调用，屏幕卡在当前画面
     hasScreenSaver = false;
 
-    if (!SD_MMC.exists("/screensaver.raw")) {
+    if (!SD_MMC.exists(SD_FILE_SCREENSAVER)) {
         if (lockScreenPage) {
             lv_obj_clean(lockScreenPage);
         } else {
@@ -251,7 +250,7 @@ void loadScreenSaver() {
         return;
     }
 
-    File f = SD_MMC.open("/screensaver.raw", FILE_READ);
+    File f = SD_MMC.open(SD_FILE_SCREENSAVER, FILE_READ);
     if (!f) { hasScreenSaver = false; return; }
     uint8_t *buf = drv->getBuffer();
     int len = drv->getBufferLen();
@@ -325,7 +324,8 @@ static String bookmarkPath(const String& bookPath) {
     int dot = p.lastIndexOf('.');
     if (dot > 0) p = p.substring(0, dot);
     // 书籍路径统一为 /book/...，映射到 /bookmark/...
-    p = "/bookmark/" + p.substring(6);
+    const String bookPrefix = String(SD_DIR_BOOK) + "/";
+    p = String(SD_DIR_BOOKMARK) + "/" + p.substring(bookPrefix.length());
     return p + "_bmk.dat";
 }
 
@@ -349,7 +349,7 @@ void loadBookmarks(const String& bookPath) {
 }
 
 void saveBookmark(const String& bookPath, uint32_t offset) {
-    if (!SD_MMC.exists("/bookmark")) SD_MMC.mkdir("/bookmark");
+    if (!SD_MMC.exists(SD_DIR_BOOKMARK)) SD_MMC.mkdir(SD_DIR_BOOKMARK);
     loadBookmarks(bookPath);
     for (auto o : bookmarkList) if (o == offset) return;
     // FIFO 淘汰：最多保留 MAX_BOOKMARKS 条书签，超限时删除最旧的
@@ -398,14 +398,14 @@ void createBookmarkPage() {
         lv_obj_set_size(bookmarkPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(bookmarkPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(bookmarkPage, 5, 0);
+    lv_obj_set_style_pad_all(bookmarkPage, PAGE_PAD, 0);
     lv_obj_set_scroll_dir(bookmarkPage, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(bookmarkPage, LV_SCROLLBAR_MODE_ON);
 
     lv_obj_t *title = lv_label_create(bookmarkPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_label_set_text(title, "书签");
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, TITLE_Y);
 
     lv_obj_t *line = lv_obj_create(bookmarkPage);
     lv_obj_set_size(line, SEPARATOR_W, SEPARATOR_H);
@@ -467,13 +467,13 @@ void createBookmarkPage() {
             lv_obj_set_style_text_color(item, lv_color_white(), 0);
             prevSelectedBookmarkLabel = item;
         }
-        lv_obj_set_pos(item, 5, startY + i * LINE_H);
-        lv_obj_set_size(item, SCREEN_WIDTH - 10, LINE_H);
+        lv_obj_set_pos(item, PAGE_PAD, startY + i * LINE_H);
+        lv_obj_set_size(item, LIST_W, LINE_H);
         bookmarkItemLabels.push_back(item);
     }
     if (bf) bf.close();
 
-    lv_obj_set_content_height(bookmarkPage, startY + bookmarkList.size() * LINE_H + 10);
+    lv_obj_set_content_height(bookmarkPage, startY + bookmarkList.size() * LINE_H + FOOTER_MARGIN);
 
     // 每个书签恒对应一个 label，selectedBookmarkIndex 已在函数开头钳位
     lv_obj_scroll_to_view(bookmarkItemLabels[selectedBookmarkIndex], LV_ANIM_OFF);
@@ -563,11 +563,14 @@ void createHelpPage() {
         lv_obj_set_style_bg_color(helpPage, lv_color_white(), 0);
     }
     
-    // 帮助页行高：略小于字体行高以容纳更多条目（密集信息页）
-    // 16 是经验值，在 200px 屏幕可显示 12 行（留出顶部标题空间）
-    const int LINE_H = 16;
-    // 越界保护：确保 helpCurrentPage 在有效范围 [0, 4]
+    lv_obj_set_scroll_dir(helpPage, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(helpPage, LV_SCROLLBAR_MODE_ON);
+
+    // 帮助页行高取字体实测行高，任意字号下均不重叠，超出屏幕时垂直滚动
+    const int LINE_H = LIST_LINE_H;
+    // 越界保护：确保 helpCurrentPage 在有效范围 [0, helpTotalPages-1]
     if (helpCurrentPage < 0 || helpCurrentPage >= helpTotalPages) helpCurrentPage = 0;
+    int row = 0;
     for (int i = 0; i < (int)(sizeof(helpPages[0])/sizeof(helpPages[0][0])) && helpPages[helpCurrentPage][i] != NULL; i++) {
         const char *text = helpPages[helpCurrentPage][i];
         if (strlen(text) == 0) continue;
@@ -575,8 +578,10 @@ void createHelpPage() {
         lv_obj_set_style_text_font(label, &APP_FONT, 0);
         lv_obj_set_style_text_color(label, lv_color_black(), 0);
         lv_label_set_text(label, text);
-        lv_obj_set_pos(label, 3, 2 + i * LINE_H);
+        lv_obj_set_pos(label, PAGE_PAD, PAGE_PAD + row * LINE_H);
+        row++;
     }
+    lv_obj_set_content_height(helpPage, PAGE_PAD + row * LINE_H + FOOTER_MARGIN);
 }
 
 // ========== 功能选择页 ==========
@@ -609,14 +614,14 @@ void createSelectPage() {
         lv_obj_set_size(selectPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(selectPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(selectPage, 5, 0);
+    lv_obj_set_style_pad_all(selectPage, PAGE_PAD, 0);
 
     // 标题
     lv_obj_t *title = lv_label_create(selectPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "功能选择");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(selectPage);
@@ -626,14 +631,14 @@ void createSelectPage() {
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
     // 3 个选项（垂直列表）
-    const int ITEM_START_Y = 40;
+    const int ITEM_START_Y = LIST_TOP_Y;
     for (int i = 0; i < SELECT_ITEM_COUNT; i++) {
         selectItemLabels[i] = lv_label_create(selectPage);
         lv_obj_set_style_text_font(selectItemLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(selectItemLabels[i], lv_color_black(), 0);
         lv_label_set_text(selectItemLabels[i], SELECT_ITEM_NAMES[i]);
-        lv_obj_set_pos(selectItemLabels[i], 10, ITEM_START_Y + i * LIST_LINE_H);
-        lv_obj_set_size(selectItemLabels[i], SEPARATOR_W, LIST_LINE_H);
+        lv_obj_set_pos(selectItemLabels[i], LIST_X, ITEM_START_Y + i * LIST_LINE_H);
+        lv_obj_set_size(selectItemLabels[i], LIST_W, LIST_LINE_H);
     }
 
     updateSelectHighlight();
@@ -675,7 +680,7 @@ void updateSettingsDisplay() {
 
 void updateSettingsHighlight() {
     // 可见行数随字号变化，滚动保证选中项始终在可视区内
-    int visible = (SCREEN_HEIGHT - 40 - BOTTOM_MARGIN) / LIST_LINE_H;
+    int visible = LIST_VISIBLE_ITEMS;
     if (visible < 1) visible = 1;
     if (settingsSelectedIndex < settingsScrollOffset) settingsScrollOffset = settingsSelectedIndex;
     if (settingsSelectedIndex >= settingsScrollOffset + visible) {
@@ -690,7 +695,7 @@ void updateSettingsHighlight() {
             continue;
         }
         lv_obj_clear_flag(lbl, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(lbl, 10, 40 + row * LIST_LINE_H);
+        lv_obj_set_pos(lbl, LIST_X, LIST_TOP_Y + row * LIST_LINE_H);
         bool sel = (i == settingsSelectedIndex);
         if (sel) {
             lv_obj_set_style_bg_color(lbl, lv_color_black(), 0);
@@ -714,13 +719,13 @@ void createSettingsPage() {
         lv_obj_set_size(settingsPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(settingsPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(settingsPage, 5, 0);
+    lv_obj_set_style_pad_all(settingsPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(settingsPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "设置");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *sep = lv_obj_create(settingsPage);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
@@ -728,13 +733,13 @@ void createSettingsPage() {
     lv_obj_set_style_border_width(sep, 0, 0);
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
-    const int ITEM_START_Y = 40;
+    const int ITEM_START_Y = LIST_TOP_Y;
     for (int i = 0; i < SETTINGS_ITEM_COUNT; i++) {
         settingsItemLabels[i] = lv_label_create(settingsPage);
         lv_obj_set_style_text_font(settingsItemLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(settingsItemLabels[i], lv_color_black(), 0);
-        lv_obj_set_pos(settingsItemLabels[i], 10, ITEM_START_Y + i * LIST_LINE_H);
-        lv_obj_set_size(settingsItemLabels[i], SEPARATOR_W, LIST_LINE_H);
+        lv_obj_set_pos(settingsItemLabels[i], LIST_X, ITEM_START_Y + i * LIST_LINE_H);
+        lv_obj_set_size(settingsItemLabels[i], LIST_W, LIST_LINE_H);
     }
 
     updateSettingsDisplay();
@@ -790,14 +795,14 @@ void createAlarmPage() {
         lv_obj_set_size(alarmPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(alarmPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(alarmPage, 5, 0);
+    lv_obj_set_style_pad_all(alarmPage, PAGE_PAD, 0);
 
     // 标题
     lv_obj_t *title = lv_label_create(alarmPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "闹钟");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(alarmPage);
@@ -807,13 +812,13 @@ void createAlarmPage() {
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
     // 3 个闹钟项（垂直列表）：开关/时/分
-    const int ITEM_START_Y = 45;
+    const int ITEM_START_Y = LIST_TOP_Y;
     for (int i = 0; i < ALARM_ITEM_COUNT; i++) {
         alarmItemLabels[i] = lv_label_create(alarmPage);
         lv_obj_set_style_text_font(alarmItemLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(alarmItemLabels[i], lv_color_black(), 0);
-        lv_obj_set_pos(alarmItemLabels[i], 10, ITEM_START_Y + i * LIST_LINE_H);
-        lv_obj_set_size(alarmItemLabels[i], SEPARATOR_W, LIST_LINE_H);
+        lv_obj_set_pos(alarmItemLabels[i], LIST_X, ITEM_START_Y + i * LIST_LINE_H);
+        lv_obj_set_size(alarmItemLabels[i], LIST_W, LIST_LINE_H);
     }
 
     // 闹钟音频缺失提示：未上传 alarm.mp3 时提示用户去 WiFi传输 上传
@@ -821,11 +826,11 @@ void createAlarmPage() {
         lv_obj_t *audioHint = lv_label_create(alarmPage);
         lv_obj_set_style_text_font(audioHint, &APP_FONT, 0);
         lv_obj_set_style_text_color(audioHint, lv_color_black(), 0);
-        lv_obj_set_width(audioHint, SCREEN_WIDTH - 10);
+        lv_obj_set_width(audioHint, LIST_W);
         lv_label_set_long_mode(audioHint, LV_LABEL_LONG_WRAP);
         lv_label_set_text(audioHint, "请上传闹钟音频\n设置→WiFi传输→闹钟音频");
         lv_obj_set_style_text_align(audioHint, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(audioHint, LV_ALIGN_BOTTOM_MID, 0, -10);
+        lv_obj_align(audioHint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
     }
 
     updateAlarmDisplay();
@@ -845,7 +850,7 @@ void createAlarmFirePage() {
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "闹钟");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     char buf[16];
     snprintf(buf, sizeof(buf), "%02d:%02d", alarmHour, alarmMinute);
@@ -853,13 +858,13 @@ void createAlarmFirePage() {
     lv_obj_set_style_text_font(timeLbl, &APP_FONT, 0);
     lv_obj_set_style_text_color(timeLbl, lv_color_black(), 0);
     lv_label_set_text(timeLbl, buf);
-    lv_obj_align(timeLbl, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_align(timeLbl, LV_ALIGN_CENTER, 0, -LIST_LINE_H / 2);
 
     lv_obj_t *hint = lv_label_create(alarmFirePage);
     lv_obj_set_style_text_font(hint, &APP_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "按键关闭");
-    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 140);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
 }
 
 bool loadAlarm() {
@@ -1044,7 +1049,8 @@ void applyLayoutOptimize(bool on) {
 OptionModal optionModal;
 
 static int modalVisibleRows() {
-    int rows = (SCREEN_HEIGHT - 40 - LIST_LINE_H - BOTTOM_MARGIN) / LIST_LINE_H;
+    // 底部提示占一行，由屏幕尺寸与字体实测行高派生
+    int rows = LIST_VISIBLE_ITEMS - 1;
     return rows < 1 ? 1 : rows;
 }
 
@@ -1077,7 +1083,7 @@ void updateOptionModal() {
             continue;
         }
         lv_obj_clear_flag(lbl, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(lbl, 10, 40 + row * LIST_LINE_H);
+        lv_obj_set_pos(lbl, LIST_X, LIST_TOP_Y + row * LIST_LINE_H);
         lv_label_set_text(lbl, optionModal.options[i].c_str());
         if (i == optionModal.selected) {
             lv_obj_set_style_bg_color(lbl, lv_color_black(), 0);
@@ -1191,7 +1197,7 @@ void openOptionModal(ModalAction action) {
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, optionModal.title);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t* sep = lv_obj_create(optionModal.page);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
@@ -1205,15 +1211,15 @@ void openOptionModal(ModalAction action) {
         lv_obj_t* lbl = lv_label_create(optionModal.page);
         lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
         lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
-        lv_obj_set_size(lbl, SEPARATOR_W, LIST_LINE_H);
+        lv_obj_set_size(lbl, LIST_W, LIST_LINE_H);
         optionModal.labels[i] = lbl;
     }
     lv_obj_t* hint = lv_label_create(optionModal.page);
     lv_obj_set_style_text_font(hint, &APP_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "短按选 长按定");
-    lv_obj_set_pos(hint, 10, 40 + visible * LIST_LINE_H);
-    lv_obj_set_size(hint, SEPARATOR_W, LIST_LINE_H);
+    lv_obj_set_pos(hint, LIST_X, LIST_TOP_Y + visible * LIST_LINE_H);
+    lv_obj_set_size(hint, LIST_W, LIST_LINE_H);
 
     updateOptionModal();
     lv_refr_now(NULL);
@@ -1327,13 +1333,15 @@ void createMainPage() {
         lv_obj_set_style_text_font(timeLabel, &lv_font_montserrat_32, 0);
         lv_obj_set_style_text_color(timeLabel, lv_color_black(), 0);
         lv_label_set_text(timeLabel, "--:--");
-        lv_obj_align(timeLabel, LV_ALIGN_TOP_MID, 0, 35);
+        const int timeY = TITLE_Y + LIST_LINE_H;
+        lv_obj_align(timeLabel, LV_ALIGN_TOP_MID, 0, timeY);
 
         dateLabel = lv_label_create(scr);
         lv_obj_set_style_text_font(dateLabel, &APP_FONT, 0);
         lv_obj_set_style_text_color(dateLabel, lv_color_black(), 0);
         lv_label_set_text(dateLabel, "----\u5e74--\u6708--\u65e5");
-        lv_obj_align(dateLabel, LV_ALIGN_TOP_MID, 0, 95);
+        const int dateY = timeY + lv_font_montserrat_32.line_height + PAGE_PAD;
+        lv_obj_align(dateLabel, LV_ALIGN_TOP_MID, 0, dateY);
 
         // 闹钟提示（启用时显示）
         if (alarmEnabled) {
@@ -1343,7 +1351,7 @@ void createMainPage() {
             char buf[24];
             snprintf(buf, sizeof(buf), "闹钟 %02d:%02d", alarmHour, alarmMinute);
             lv_label_set_text(alarmHint, buf);
-            lv_obj_align(alarmHint, LV_ALIGN_TOP_MID, 0, 135);
+            lv_obj_align(alarmHint, LV_ALIGN_TOP_MID, 0, dateY + LIST_LINE_H + PAGE_PAD);
         }
 
         // 立即更新一次时间显示
@@ -1353,21 +1361,21 @@ void createMainPage() {
         hintLabel = lv_label_create(scr);
         lv_obj_set_style_text_font(hintLabel, &APP_FONT, 0);
         lv_obj_set_style_text_color(hintLabel, lv_color_black(), 0);
-        lv_obj_set_width(hintLabel, SCREEN_WIDTH - 10);
+        lv_obj_set_width(hintLabel, LIST_W);
         lv_label_set_long_mode(hintLabel, LV_LABEL_LONG_WRAP);
         lv_label_set_text(hintLabel,
             "未配网\n"
             "PWR短按 → 选择页\n"
             "选择 设置 → WiFi传输");
         lv_obj_set_style_text_align(hintLabel, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_align(hintLabel, LV_ALIGN_TOP_MID, 0, 50);
+        lv_obj_align(hintLabel, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y);
     }
 
     // 电量
     batteryLabel = lv_label_create(scr);
     lv_obj_set_style_text_font(batteryLabel, &APP_FONT, 0);
     lv_label_set_text(batteryLabel, "\u7535\u91cf: --");
-    lv_obj_align(batteryLabel, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_align(batteryLabel, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
 
     updateBatteryDisplay();
 }
@@ -1417,14 +1425,14 @@ void createBookshelfPage() {
     }
     lv_obj_set_size(shelfPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(shelfPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(shelfPage, 5, 0);
+    lv_obj_set_style_pad_all(shelfPage, PAGE_PAD, 0);
     lv_obj_set_scroll_dir(shelfPage, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(shelfPage, LV_SCROLLBAR_MODE_ON);
 
     lv_obj_t *title = lv_label_create(shelfPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_label_set_text(title, "我的书架");
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, TITLE_Y);
 
     lv_obj_t *line = lv_obj_create(shelfPage);
     lv_obj_set_size(line, SEPARATOR_W, SEPARATOR_H);
@@ -1447,8 +1455,8 @@ void createBookshelfPage() {
         lv_obj_set_style_text_font(label, &APP_FONT, 0);
         lv_obj_set_style_text_color(label, lv_color_black(), 0);
         lv_label_set_text(label, bookList[i].name.c_str());
-        lv_obj_set_pos(label, 5, startY + i * lineHeight);
-        lv_obj_set_size(label, SCREEN_WIDTH - 10, lineHeight);
+        lv_obj_set_pos(label, PAGE_PAD, startY + i * lineHeight);
+        lv_obj_set_size(label, LIST_W, lineHeight);
         lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
         bookItemLabels.push_back(label);
     }
@@ -1595,8 +1603,8 @@ void createMenuPage() {
         lv_obj_t *opt = lv_label_create(menuPage);
         lv_obj_set_style_text_font(opt, &APP_FONT, 0);
         lv_label_set_text(opt, options[i]);
-        lv_obj_set_pos(opt, 10, LIST_TOP_Y + i * LIST_LINE_H);
-        lv_obj_set_size(opt, SEPARATOR_W, LIST_LINE_H);
+        lv_obj_set_pos(opt, LIST_X, LIST_TOP_Y + i * LIST_LINE_H);
+        lv_obj_set_size(opt, LIST_W, LIST_LINE_H);
         menuOptionLabels[i] = opt;
     }
 
@@ -1611,7 +1619,7 @@ void createMenuPage() {
     } else {
         lv_label_set_text(info, "进度: --");
     }
-    lv_obj_align(info, LV_ALIGN_BOTTOM_LEFT, 10, -10);
+    lv_obj_align(info, LV_ALIGN_BOTTOM_LEFT, LIST_X, -FOOTER_MARGIN);
 
     menuSelectedIndex = 0;
     lv_obj_set_style_bg_color(menuOptionLabels[0], lv_color_black(), 0);
@@ -1735,13 +1743,13 @@ void createProvisioningPage() {
     }
     lv_obj_set_size(provisioningPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(provisioningPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(provisioningPage, 5, 0);
+    lv_obj_set_style_pad_all(provisioningPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "WiFi Setup");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *sep = lv_obj_create(provisioningPage);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
@@ -1752,32 +1760,32 @@ void createProvisioningPage() {
     lv_obj_t *line1 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line1, &APP_FONT, 0);
     lv_obj_set_style_text_color(line1, lv_color_black(), 0);
-    lv_label_set_text(line1, "AP: ePaper-Config");
-    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, 40);
+    lv_label_set_text_fmt(line1, "AP: %s", WIFI_AP_SSID);
+    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y);
 
     lv_obj_t *line2 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line2, &APP_FONT, 0);
     lv_obj_set_style_text_color(line2, lv_color_black(), 0);
     lv_label_set_text(line2, "No password");
-    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + LIST_LINE_H);
 
     lv_obj_t *line3 = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(line3, &APP_FONT, 0);
     lv_obj_set_style_text_color(line3, lv_color_black(), 0);
     lv_label_set_text(line3, "Join AP, then open:");
-    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, 86);
+    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 2 * LIST_LINE_H);
 
     lv_obj_t *ipLine = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(ipLine, &APP_FONT, 0);
     lv_obj_set_style_text_color(ipLine, lv_color_black(), 0);
-    lv_label_set_text(ipLine, "http://192.168.4.1");
-    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, 108);
+    lv_label_set_text_fmt(ipLine, "http://%s", WIFI_AP_IP);
+    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 3 * LIST_LINE_H);
 
     lv_obj_t *hint = lv_label_create(provisioningPage);
     lv_obj_set_style_text_font(hint, &APP_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "Hold BOOT to exit");
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
 }
 
 // ========== 首次字体引导页面（全英文，仅 ASCII 字体时亦可清晰显示） ==========
@@ -1790,13 +1798,13 @@ void createFontSetupPage() {
     }
     lv_obj_set_size(transferPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(transferPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(transferPage, 5, 0);
+    lv_obj_set_style_pad_all(transferPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(transferPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "Step 2: Font");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *sep = lv_obj_create(transferPage);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
@@ -1806,17 +1814,14 @@ void createFontSetupPage() {
 
     const char* lines[] = {
         "Upload a .ttf font",
-        "from your phone:",
-        "",
         "Open in browser:"
     };
-    const int ys[] = { 40, 60, 80, 100 };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
         lv_obj_t *lbl = lv_label_create(transferPage);
         lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
         lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
         lv_label_set_text(lbl, lines[i]);
-        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, ys[i]);
+        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + i * LIST_LINE_H);
     }
 
     transferIPLabel = lv_label_create(transferPage);
@@ -1824,13 +1829,13 @@ void createFontSetupPage() {
     lv_obj_set_style_text_color(transferIPLabel, lv_color_black(), 0);
     String url = "http://" + wifiAPIP;
     lv_label_set_text(transferIPLabel, url.c_str());
-    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, 122);
+    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 2 * LIST_LINE_H);
 
     lv_obj_t *hint = lv_label_create(transferPage);
     lv_obj_set_style_text_font(hint, &APP_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "Hold BOOT to exit");
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
 }
 
 // ========== 传输页面（EPaper UI） ==========
@@ -1843,13 +1848,13 @@ void createTransferPage() {
     }
     lv_obj_set_size(transferPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(transferPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(transferPage, 5, 0);
+    lv_obj_set_style_pad_all(transferPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(transferPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "WiFi \u4f20\u8f93");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *sep = lv_obj_create(transferPage);
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
@@ -1865,26 +1870,14 @@ void createTransferPage() {
     lv_obj_set_style_text_color(wifiLine, lv_color_black(), 0);
     String wifiText = String("WiFi: ") + displaySSID;
     lv_label_set_text(wifiLine, wifiText.c_str());
-    lv_obj_align(wifiLine, LV_ALIGN_TOP_MID, 0, 38);
+    lv_obj_align(wifiLine, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y);
 
     transferIPLabel = lv_label_create(transferPage);
     lv_obj_set_style_text_font(transferIPLabel, &APP_FONT, 0);
     lv_obj_set_style_text_color(transferIPLabel, lv_color_black(), 0);
     String ipText = (wifiAPIP.length() > 0) ? String("IP: ") + wifiAPIP : "IP: \u83b7\u53d6\u4e2d...";
     lv_label_set_text(transferIPLabel, ipText.c_str());
-    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, 63);
-
-    lv_obj_t *hint1 = lv_label_create(transferPage);
-    lv_obj_set_style_text_font(hint1, &APP_FONT, 0);
-    lv_obj_set_style_text_color(hint1, lv_color_black(), 0);
-    lv_label_set_text(hint1, "\u6d4f\u89c8\u5668\u8bbf\u95ee\u4e0a\u8ff0IP");
-    lv_obj_align(hint1, LV_ALIGN_TOP_MID, 0, 95);
-
-    lv_obj_t *hint2 = lv_label_create(transferPage);
-    lv_obj_set_style_text_font(hint2, &APP_FONT, 0);
-    lv_obj_set_style_text_color(hint2, lv_color_black(), 0);
-    lv_label_set_text(hint2, "\u4e0a\u4f20\u4e66\u7c4d/\u97f3\u4e50/\u56fe\u7247/\u5b57\u4f53");
-    lv_obj_align(hint2, LV_ALIGN_TOP_MID, 0, 117);
+    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + LIST_LINE_H);
 
     lv_obj_t *fontLine = lv_label_create(transferPage);
     lv_obj_set_style_text_font(fontLine, &APP_FONT, 0);
@@ -1894,13 +1887,13 @@ void createTransferPage() {
     if (slash >= 0) fn = fn.substring(slash + 1);
     String fontText = "Font: " + utf8TruncateByChars(fn, 12, true);
     lv_label_set_text(fontLine, fontText.c_str());
-    lv_obj_align(fontLine, LV_ALIGN_TOP_MID, 0, 139);
+    lv_obj_align(fontLine, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 2 * LIST_LINE_H);
 
     lv_obj_t *exitHint = lv_label_create(transferPage);
     lv_obj_set_style_text_font(exitHint, &APP_FONT, 0);
     lv_obj_set_style_text_color(exitHint, lv_color_black(), 0);
     lv_label_set_text(exitHint, "BOOT\u957f\u6309\u9000\u51fa");
-    lv_obj_align(exitHint, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_align(exitHint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
 }
 
 // ========== Web 路由注册（仅注册一次） ==========
@@ -1936,7 +1929,7 @@ void ensureWebRoutes() {
             // 跳过隐藏网络（空 SSID）和自身热点
             String ssid = WiFi.SSID(i);
             if (ssid.length() == 0) continue;
-            if (ssid == "ePaper-Config") continue;
+            if (ssid == WIFI_AP_SSID) continue;
             JsonObject net = networks.add<JsonObject>();
             net["ssid"] = ssid;
             net["rssi"] = WiFi.RSSI(i);
@@ -2080,14 +2073,14 @@ void ensureWebRoutes() {
         doc["sdMounted"] = sdMounted;
         JsonArray files = doc["files"].to<JsonArray>();
 
-        if (SD_MMC.exists("/book")) {
-            File root = SD_MMC.open("/book");
+        if (SD_MMC.exists(SD_DIR_BOOK)) {
+            File root = SD_MMC.open(SD_DIR_BOOK);
             if (root && root.isDirectory()) {
                 File entry = root.openNextFile();
                 while (entry) {
                     if (!entry.isDirectory()) {
                         JsonObject f = files.add<JsonObject>();
-                        f["name"] = String("/book/") + String(entry.name());
+                        f["name"] = String(SD_DIR_BOOK) + "/" + String(entry.name());
                         f["size"] = entry.size();
                     }
                     entry.close();
@@ -2097,14 +2090,14 @@ void ensureWebRoutes() {
             }
         }
 
-        if (SD_MMC.exists("/music")) {
-            File root = SD_MMC.open("/music");
+        if (SD_MMC.exists(SD_DIR_MUSIC)) {
+            File root = SD_MMC.open(SD_DIR_MUSIC);
             if (root && root.isDirectory()) {
                 File entry = root.openNextFile();
                 while (entry) {
                     if (!entry.isDirectory()) {
                         JsonObject f = files.add<JsonObject>();
-                        f["name"] = String("/music/") + String(entry.name());
+                        f["name"] = String(SD_DIR_MUSIC) + "/" + String(entry.name());
                         f["size"] = entry.size();
                     }
                     entry.close();
@@ -2143,7 +2136,7 @@ void ensureWebRoutes() {
         if (!server.hasArg("path")) { doc["ok"] = false; sendJson(400); return; }
         String path = server.arg("path");
         // 允许删除书籍、音乐、闹钟音频
-        if (!path.startsWith("/book/") && !path.startsWith("/music/") && path != ALARM_SOUND_PATH) {
+        if (!path.startsWith(String(SD_DIR_BOOK) + "/") && !path.startsWith(String(SD_DIR_MUSIC) + "/") && path != ALARM_SOUND_PATH) {
             doc["ok"] = false; sendJson(400); return;
         }
         if (path.indexOf("/../") >= 0) { doc["ok"] = false; sendJson(400); return; }
@@ -2154,7 +2147,7 @@ void ensureWebRoutes() {
             return;
         }
         bool ok = SD_MMC.exists(path) && SD_MMC.remove(path);
-        if (ok && path.startsWith("/book/")) {
+        if (ok && path.startsWith(String(SD_DIR_BOOK) + "/")) {
             Reader::removeCacheByBookPath(path);
             removeBookmarkFile(path);
         }
@@ -2205,7 +2198,7 @@ void startProvisioningMode() {
 
     WiFi.mode(WIFI_AP);
     // 无密码热点
-    if (!WiFi.softAP("ePaper-Config")) {
+    if (!WiFi.softAP(WIFI_AP_SSID)) {
         Serial.println("[WIFI] softAP failed");
         return;
     }
@@ -2323,15 +2316,15 @@ void handleFileUpload() {
             return;
         }
         if (lowerName.endsWith(".txt")) {
-            if (!SD_MMC.exists("/book")) SD_MMC.mkdir("/book");
-            lastUploadBookPath = uniqueFilePath("/book", filename, ".txt");
+            if (!SD_MMC.exists(SD_DIR_BOOK)) SD_MMC.mkdir(SD_DIR_BOOK);
+            lastUploadBookPath = uniqueFilePath(SD_DIR_BOOK, filename, ".txt");
             uploadFile = SD_MMC.open(lastUploadBookPath, FILE_WRITE);
         } else if (lowerName.endsWith(".raw")) {
-            if (SD_MMC.exists("/screensaver.raw")) SD_MMC.remove("/screensaver.raw");
-            uploadFile = SD_MMC.open("/screensaver.raw", FILE_WRITE);
+            if (SD_MMC.exists(SD_FILE_SCREENSAVER)) SD_MMC.remove(SD_FILE_SCREENSAVER);
+            uploadFile = SD_MMC.open(SD_FILE_SCREENSAVER, FILE_WRITE);
         } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
-            if (!SD_MMC.exists("/music")) SD_MMC.mkdir("/music");
-            uploadFile = SD_MMC.open(uniqueFilePath("/music", filename, ""), FILE_WRITE);
+            if (!SD_MMC.exists(SD_DIR_MUSIC)) SD_MMC.mkdir(SD_DIR_MUSIC);
+            uploadFile = SD_MMC.open(uniqueFilePath(SD_DIR_MUSIC, filename, ""), FILE_WRITE);
         } else if (isFont) {
             // 通用字体文件：保留原文件名，同名覆盖；大小硬上限 24MB
             if (upload.totalSize > uploadMaxBytes) {
@@ -2340,8 +2333,8 @@ void handleFileUpload() {
                 uploadResetBuf();
                 return;
             }
-            if (!SD_MMC.exists("/fonts")) SD_MMC.mkdir("/fonts");
-            lastUploadFontPath = String("/fonts/") + filename;
+            if (!SD_MMC.exists(SD_DIR_FONTS)) SD_MMC.mkdir(SD_DIR_FONTS);
+            lastUploadFontPath = String(SD_DIR_FONTS) + "/" + filename;
             if (SD_MMC.exists(lastUploadFontPath)) SD_MMC.remove(lastUploadFontPath);
             uploadFile = SD_MMC.open(lastUploadFontPath, FILE_WRITE);
         } else {
@@ -2395,7 +2388,7 @@ void handleFileUpload() {
             } else if (endLower.endsWith(".raw")) {
                 hasScreenSaver = true;
             } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
-                musicPlayer.scanFolder("/music");
+                musicPlayer.scanFolder(SD_DIR_MUSIC);
             }
         }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
@@ -2444,13 +2437,13 @@ void createChapterGroupPage() {
     }
     lv_obj_set_size(chapterGroupPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(chapterGroupPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(chapterGroupPage, 5, 0);
+    lv_obj_set_style_pad_all(chapterGroupPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(chapterGroupPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "章节跳转 - 选择分组");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *line = lv_obj_create(chapterGroupPage);
     lv_obj_set_size(line, SEPARATOR_W, SEPARATOR_H);
@@ -2499,8 +2492,8 @@ void createChapterGroupPage() {
             lv_obj_set_style_text_color(item, lv_color_white(), 0);
         }
 
-        lv_obj_set_pos(item, 5, y);
-        lv_obj_set_size(item, SCREEN_WIDTH - 10, LINE_H);
+        lv_obj_set_pos(item, PAGE_PAD, y);
+        lv_obj_set_size(item, LIST_W, LINE_H);
         y += LINE_H;
 
         // 缓存 label 指针（使用相对于 scrollOffset 的索引）
@@ -2594,13 +2587,13 @@ void createChapterSelectPage() {
     }
     lv_obj_set_size(chapterSelectPage, SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_obj_set_style_bg_color(chapterSelectPage, lv_color_white(), 0);
-    lv_obj_set_style_pad_all(chapterSelectPage, 5, 0);
+    lv_obj_set_style_pad_all(chapterSelectPage, PAGE_PAD, 0);
 
     lv_obj_t *title = lv_label_create(chapterSelectPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text_fmt(title, "章节选择 (组%d)", chapterGroupIndex + 1);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     lv_obj_t *line = lv_obj_create(chapterSelectPage);
     lv_obj_set_size(line, SEPARATOR_W, SEPARATOR_H);
@@ -2654,8 +2647,8 @@ void createChapterSelectPage() {
             lv_obj_set_style_text_color(item, lv_color_white(), 0);
         }
 
-        lv_obj_set_pos(item, 5, y);
-        lv_obj_set_size(item, SCREEN_WIDTH - 10, LINE_H);
+        lv_obj_set_pos(item, PAGE_PAD, y);
+        lv_obj_set_size(item, LIST_W, LINE_H);
         y += LINE_H;
 
         // 缓存 label 指针
@@ -2735,7 +2728,7 @@ static String formatTime(uint32_t seconds) {
 // 缓存结构: [4字节currentIndex][1字节volume][1字节playMode][4字节保留]
 void saveMusicCache() {
     if (!sdMounted) return;
-    if (!SD_MMC.exists("/music")) SD_MMC.mkdir("/music");
+    if (!SD_MMC.exists(SD_DIR_MUSIC)) SD_MMC.mkdir(SD_DIR_MUSIC);
     File f = SD_MMC.open(MUSIC_CACHE_PATH, FILE_WRITE);
     if (!f) return;
     int32_t idx = musicPlayer.getCurrentIndex();
@@ -2803,7 +2796,7 @@ void createMusicMainPage() {
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "音乐");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(musicMainPage);
@@ -2817,16 +2810,16 @@ void createMusicMainPage() {
     lv_obj_set_style_text_font(mainOptionLabels[0], &APP_FONT, 0);
     lv_obj_set_style_text_color(mainOptionLabels[0], lv_color_black(), 0);
     lv_label_set_text(mainOptionLabels[0], "  正在播放  ");
-    lv_obj_set_pos(mainOptionLabels[0], 30, 60);
-    lv_obj_set_size(mainOptionLabels[0], SCREEN_WIDTH - 60, 30);
+    lv_obj_set_pos(mainOptionLabels[0], LIST_X, LIST_TOP_Y);
+    lv_obj_set_size(mainOptionLabels[0], LIST_W, LIST_LINE_H);
 
     // 选项：全部音乐
     mainOptionLabels[1] = lv_label_create(musicMainPage);
     lv_obj_set_style_text_font(mainOptionLabels[1], &APP_FONT, 0);
     lv_obj_set_style_text_color(mainOptionLabels[1], lv_color_black(), 0);
     lv_label_set_text(mainOptionLabels[1], "  全部音乐  ");
-    lv_obj_set_pos(mainOptionLabels[1], 30, 100);
-    lv_obj_set_size(mainOptionLabels[1], SCREEN_WIDTH - 60, 30);
+    lv_obj_set_pos(mainOptionLabels[1], LIST_X, LIST_TOP_Y + LIST_LINE_H);
+    lv_obj_set_size(mainOptionLabels[1], LIST_W, LIST_LINE_H);
 
     updateMusicMainHighlight();
 }
@@ -2908,14 +2901,14 @@ void createMusicListPage() {
         lv_obj_set_size(musicListPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(musicListPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(musicListPage, 5, 0);
+    lv_obj_set_style_pad_all(musicListPage, PAGE_PAD, 0);
 
     // 标题（占一个 label 槽位）
     musicListLabels[MUSIC_LIST_VISIBLE] = lv_label_create(musicListPage);
     lv_obj_set_style_text_font(musicListLabels[MUSIC_LIST_VISIBLE], &APP_FONT, 0);
     lv_obj_set_style_text_color(musicListLabels[MUSIC_LIST_VISIBLE], lv_color_black(), 0);
     lv_label_set_text_fmt(musicListLabels[MUSIC_LIST_VISIBLE], "全部音乐 (%d)", musicPlayer.getCount());
-    lv_obj_align(musicListLabels[MUSIC_LIST_VISIBLE], LV_ALIGN_TOP_LEFT, 0, 5);
+    lv_obj_align(musicListLabels[MUSIC_LIST_VISIBLE], LV_ALIGN_TOP_LEFT, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(musicListPage);
@@ -2933,8 +2926,8 @@ void createMusicListPage() {
         lv_obj_set_style_text_font(musicListLabels[i], &APP_FONT, 0);
         lv_obj_set_style_text_color(musicListLabels[i], lv_color_black(), 0);
         lv_label_set_long_mode(musicListLabels[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_pos(musicListLabels[i], 5, LIST_TOP + i * LINE_H);
-        lv_obj_set_size(musicListLabels[i], SCREEN_WIDTH - 10, LINE_H);
+        lv_obj_set_pos(musicListLabels[i], PAGE_PAD, LIST_TOP + i * LINE_H);
+        lv_obj_set_size(musicListLabels[i], LIST_W, LINE_H);
     }
 
     // 填充内容
@@ -2957,14 +2950,14 @@ void createMusicPlayPage() {
         lv_obj_set_size(musicPlayPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(musicPlayPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(musicPlayPage, 5, 0);
+    lv_obj_set_style_pad_all(musicPlayPage, PAGE_PAD, 0);
 
     // 标题
     lv_obj_t *title = lv_label_create(musicPlayPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "正在播放");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(musicPlayPage);
@@ -2978,19 +2971,21 @@ void createMusicPlayPage() {
     lv_obj_set_style_text_font(playNameLabel, &APP_FONT, 0);
     lv_obj_set_style_text_color(playNameLabel, lv_color_black(), 0);
     lv_label_set_long_mode(playNameLabel, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(playNameLabel, SCREEN_WIDTH - 20);
-    lv_obj_set_pos(playNameLabel, 10, 35);
-    // 限制高度为 MUSIC_NAME_LINES 行（基于字体行高自动计算）
-    lv_obj_set_height(playNameLabel, LIST_LINE_H * MUSIC_NAME_LINES);
+    lv_obj_set_width(playNameLabel, LIST_W);
+    lv_obj_set_pos(playNameLabel, LIST_X, LIST_TOP_Y);
+    // 曲名高度不超过进度条上沿，任意字号下不重叠
+    const int nameMaxH = MUSIC_BAR_Y - LIST_TOP_Y - PAGE_PAD;
+    const int nameH = LIST_LINE_H * MUSIC_NAME_LINES;
+    lv_obj_set_height(playNameLabel, nameH < nameMaxH ? nameH : nameMaxH);
 
-    // 进度条
+    // 进度条（位置与宽度由屏幕尺寸、边距与实测行高派生）
     const int BAR_Y = MUSIC_BAR_Y;
-    const int BAR_W = SCREEN_WIDTH - 30;
+    const int BAR_W = LIST_W - 2 * LIST_X;
     const int BAR_H = MUSIC_BAR_H;
 
     playProgressBar = lv_obj_create(musicPlayPage);
     lv_obj_set_size(playProgressBar, BAR_W, BAR_H);
-    lv_obj_set_pos(playProgressBar, 15, BAR_Y);
+    lv_obj_set_pos(playProgressBar, LIST_X, BAR_Y);
     lv_obj_set_style_bg_color(playProgressBar, lv_color_make(0xE0, 0xE0, 0xE0), 0);
     lv_obj_set_style_border_width(playProgressBar, 0, 0);
     lv_obj_set_style_radius(playProgressBar, 3, 0);
@@ -3003,26 +2998,26 @@ void createMusicPlayPage() {
     lv_obj_set_style_border_width(playProgressFill, 0, 0);
     lv_obj_set_style_radius(playProgressFill, 3, 0);
 
-    // 进度条下方：左时间 | 中符号 | 右时长
-    const int TIME_Y = 140;
+    // 进度条下方：左时间 | 中符号 | 右时长（按屏幕边缘对齐，不写死像素宽度）
+    const int TIME_Y = MUSIC_TIME_Y;
 
     playCurTimeLabel = lv_label_create(musicPlayPage);
     lv_obj_set_style_text_font(playCurTimeLabel, &APP_FONT, 0);
     lv_obj_set_style_text_color(playCurTimeLabel, lv_color_black(), 0);
     lv_label_set_text(playCurTimeLabel, "00:00");
-    lv_obj_set_pos(playCurTimeLabel, 15, TIME_Y);
+    lv_obj_align(playCurTimeLabel, LV_ALIGN_TOP_LEFT, LIST_X, TIME_Y);
 
     playSymbolLabel = lv_label_create(musicPlayPage);
     lv_obj_set_style_text_font(playSymbolLabel, &APP_FONT, 0);
     lv_obj_set_style_text_color(playSymbolLabel, lv_color_black(), 0);
     lv_label_set_text(playSymbolLabel, ">");
-    lv_obj_set_pos(playSymbolLabel, SCREEN_WIDTH / 2 - 5, TIME_Y);
+    lv_obj_align(playSymbolLabel, LV_ALIGN_TOP_MID, 0, TIME_Y);
 
     playTotalTimeLabel = lv_label_create(musicPlayPage);
     lv_obj_set_style_text_font(playTotalTimeLabel, &APP_FONT, 0);
     lv_obj_set_style_text_color(playTotalTimeLabel, lv_color_black(), 0);
     lv_label_set_text(playTotalTimeLabel, "00:00");
-    lv_obj_set_pos(playTotalTimeLabel, SCREEN_WIDTH - 55, TIME_Y);
+    lv_obj_align(playTotalTimeLabel, LV_ALIGN_TOP_RIGHT, -LIST_X, TIME_Y);
 
     updateMusicPlayPage();
 }
@@ -3134,14 +3129,14 @@ void createMusicSettingsPage() {
         lv_obj_set_size(musicSettingsPage, SCREEN_WIDTH, SCREEN_HEIGHT);
         lv_obj_set_style_bg_color(musicSettingsPage, lv_color_white(), 0);
     }
-    lv_obj_set_style_pad_all(musicSettingsPage, 5, 0);
+    lv_obj_set_style_pad_all(musicSettingsPage, PAGE_PAD, 0);
 
     // 标题
     lv_obj_t *title = lv_label_create(musicSettingsPage);
     lv_obj_set_style_text_font(title, &APP_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "播放设置");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
 
     // 分割线
     lv_obj_t *sep = lv_obj_create(musicSettingsPage);
@@ -3151,37 +3146,37 @@ void createMusicSettingsPage() {
     lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
 
     // 播放模式 / 音量 / 返回 / 退出播放：Y 坐标基于 LIST_LINE_H 步进
-    const int SETTINGS_START_Y = 40;
+    const int SETTINGS_START_Y = LIST_TOP_Y;
     settingsLabels[0] = lv_label_create(musicSettingsPage);
     lv_obj_set_style_text_font(settingsLabels[0], &APP_FONT, 0);
     lv_obj_set_style_text_color(settingsLabels[0], lv_color_black(), 0);
     lv_label_set_text_fmt(settingsLabels[0], "模式: %s", getPlayModeStr(musicPlayer.getPlayMode()));
-    lv_obj_set_pos(settingsLabels[0], 10, SETTINGS_START_Y);
-    lv_obj_set_size(settingsLabels[0], SEPARATOR_W, LIST_LINE_H);
+    lv_obj_set_pos(settingsLabels[0], LIST_X, SETTINGS_START_Y);
+    lv_obj_set_size(settingsLabels[0], LIST_W, LIST_LINE_H);
 
     // 音量
     settingsLabels[1] = lv_label_create(musicSettingsPage);
     lv_obj_set_style_text_font(settingsLabels[1], &APP_FONT, 0);
     lv_obj_set_style_text_color(settingsLabels[1], lv_color_black(), 0);
     lv_label_set_text_fmt(settingsLabels[1], "音量: %d", musicPlayer.getVolume());
-    lv_obj_set_pos(settingsLabels[1], 10, SETTINGS_START_Y + LIST_LINE_H);
-    lv_obj_set_size(settingsLabels[1], SEPARATOR_W, LIST_LINE_H);
+    lv_obj_set_pos(settingsLabels[1], LIST_X, SETTINGS_START_Y + LIST_LINE_H);
+    lv_obj_set_size(settingsLabels[1], LIST_W, LIST_LINE_H);
 
     // 返回
     settingsLabels[2] = lv_label_create(musicSettingsPage);
     lv_obj_set_style_text_font(settingsLabels[2], &APP_FONT, 0);
     lv_obj_set_style_text_color(settingsLabels[2], lv_color_black(), 0);
     lv_label_set_text(settingsLabels[2], "返回");
-    lv_obj_set_pos(settingsLabels[2], 10, SETTINGS_START_Y + 2 * LIST_LINE_H);
-    lv_obj_set_size(settingsLabels[2], SEPARATOR_W, LIST_LINE_H);
+    lv_obj_set_pos(settingsLabels[2], LIST_X, SETTINGS_START_Y + 2 * LIST_LINE_H);
+    lv_obj_set_size(settingsLabels[2], LIST_W, LIST_LINE_H);
 
     // 退出播放
     settingsLabels[3] = lv_label_create(musicSettingsPage);
     lv_obj_set_style_text_font(settingsLabels[3], &APP_FONT, 0);
     lv_obj_set_style_text_color(settingsLabels[3], lv_color_black(), 0);
     lv_label_set_text(settingsLabels[3], "退出播放");
-    lv_obj_set_pos(settingsLabels[3], 10, SETTINGS_START_Y + 3 * LIST_LINE_H);
-    lv_obj_set_size(settingsLabels[3], SEPARATOR_W, LIST_LINE_H);
+    lv_obj_set_pos(settingsLabels[3], LIST_X, SETTINGS_START_Y + 3 * LIST_LINE_H);
+    lv_obj_set_size(settingsLabels[3], LIST_W, LIST_LINE_H);
 
     updateMusicSettingsHighlight();
 }

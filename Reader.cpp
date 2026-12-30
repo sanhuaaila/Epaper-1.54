@@ -826,7 +826,7 @@ bool Reader::open(const String &path, const lv_font_t *f,
     filePath = path;
     BKLOG("open: fileSize=%lu", fileSize);
 
-    if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
+    if (!SD_MMC.exists(SD_DIR_CACHE)) SD_MMC.mkdir(SD_DIR_CACHE);
     String bookCache = cacheDirPath();
     if (!SD_MMC.exists(bookCache)) SD_MMC.mkdir(bookCache);
     chapterMgr.bind(&file, filePath, fileSize);
@@ -1030,7 +1030,7 @@ uint32_t Reader::loadProgress() {
 
 String Reader::cacheDirPath() const {
     if (filePath.isEmpty()) return "";
-    return "/cache/" + Reader::getBookBaseName(filePath) + "/";
+    return String(SD_DIR_CACHE) + "/" + Reader::getBookBaseName(filePath) + "/";
 }
 
 String Reader::offsetPath() const {
@@ -1038,7 +1038,7 @@ String Reader::offsetPath() const {
 }
 
 void Reader::removeCacheByBookPath(const String& bookPath) {
-    String dir = "/cache/" + Reader::getBookBaseName(bookPath) + "/";
+    String dir = String(SD_DIR_CACHE) + "/" + Reader::getBookBaseName(bookPath) + "/";
     if (!SD_MMC.exists(dir)) return;
     File d = SD_MMC.open(dir);
     if (d && d.isDirectory()) {

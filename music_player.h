@@ -5,10 +5,11 @@
 #include <SD_MMC.h>
 #include <atomic>
 #include "audio_bsp.h"
+#include "pins_config.h"
 
 // 索引文件：二进制格式，固定记录长度，支持 O(1) 随机访问
 // [4 bytes: uint32_t count] [每条 RECORD_SIZE=128 bytes: 1B format + 127B filename]
-#define MUSIC_INDEX_PATH "/music/.index"
+#define MUSIC_INDEX_PATH SD_FILE_MUSIC_INDEX
 #define MUSIC_INDEX_RECORD_SIZE 128
 #define MUSIC_INDEX_NAME_LEN   127
 #define MUSIC_INDEX_FMT_WAV    0

@@ -76,7 +76,7 @@ extern String wifiConfigSSID;
 extern String wifiConfigPassword;
 extern int wifiFailCount;
 extern bool wifiConfigLoaded;
-#define WIFI_CONNECT_TIMEOUT_MS  15000
+// WIFI_CONNECT_TIMEOUT_MS 定义在 user_config.h
 // 配网连接状态
 enum WiFiConnState { WCONN_IDLE, WCONN_CONNECTING, WCONN_SUCCESS, WCONN_FAILED };
 extern volatile WiFiConnState connState;
@@ -179,7 +179,7 @@ extern int alarmHour;                // 闹钟小时 0-23
 extern int alarmMinute;              // 闹钟分钟 0-59
 extern time_t alarmLastFiredEpoch;   // 上次触发的时间戳（防重复触发）
 #define ALARM_ITEM_COUNT 3
-#define ALARM_SOUND_PATH "/alarm.mp3"  // 闹钟音频文件路径（独立于音乐）
+#define ALARM_SOUND_PATH SD_FILE_ALARM_SOUND  // 闹钟音频文件路径（独立于音乐）
 #define ALARM_VOLUME 90                // 闹钟默认音量
 void createAlarmPage();
 void updateAlarmHighlight();
@@ -194,7 +194,7 @@ void stopAlarmSound();               // 停止闹钟音频
 // ========== NTP 时间同步 ==========
 // 同步模式：静默（失败不提示）/ 可见（失败显示 toast）
 extern unsigned long lastNtpSyncTime;       // 上次成功 NTP 同步的时间戳（millis）
-#define NTP_RESYNC_INTERVAL_MS 86400000UL   // 24 小时自动重新同步
+// NTP_RESYNC_INTERVAL_MS 定义在 user_config.h
 // 主动同步时间（连接 WiFi → NTP 同步 → 断开 WiFi）
 // showResult: true=显示同步结果 toast, false=静默
 bool syncTimeFromNTP(bool showResult);
@@ -290,7 +290,7 @@ extern int musicListScrollOffset;
 extern int musicSettingsFocus;  // 0=播放模式, 1=音量, 2=返回, 3=退出
 
 // 缓存文件路径
-#define MUSIC_CACHE_PATH "/music/.music_cache.dat"
+#define MUSIC_CACHE_PATH SD_FILE_MUSIC_CACHE
 
 // 缓存操作
 void saveMusicCache();

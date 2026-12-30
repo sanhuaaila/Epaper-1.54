@@ -21,7 +21,7 @@ static lv_color_t *buf1 = nullptr;
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map) {
     (void)area;
     uint8_t *buf = driver->getBuffer();
-    const int BPR = EPD_WIDTH / 8;
+    const int BPR = (EPD_WIDTH * EPD_BPP + 7) / 8;
     memset(buf, 0xFF, driver->getBufferLen());
 
     lv_color_t *pixel = color_map;
@@ -45,7 +45,9 @@ void lvgl_port_force_full_refresh(void) {
 }
 
 void lvgl_port_init(void) {
-    power = new board_power_bsp_t(EPD_PWR_PIN, Audio_PWR_PIN, VBAT_PWR_PIN);
+    power = new board_power_bsp_t(EPD_PWR_PIN, AUDIO_PWR_PIN, VBAT_PWR_PIN,
+                                  EPD_PWR_ACTIVE_LEVEL, AUDIO_PWR_ACTIVE_LEVEL,
+                                  VBAT_PWR_ACTIVE_LEVEL);
     power->POWER_EPD_ON();
 
     custom_lcd_spi_t driver_config = {};
@@ -56,7 +58,7 @@ void lvgl_port_init(void) {
     driver_config.mosi = EPD_MOSI_PIN;
     driver_config.scl = EPD_SCK_PIN;
     driver_config.spi_host = EPD_SPI_NUM;
-    driver_config.buffer_len = EPD_WIDTH * EPD_HEIGHT / 8;
+    driver_config.buffer_len = EPD_WIDTH * EPD_HEIGHT * EPD_BPP / 8;
 
     driver = new epaper_driver_display(EPD_WIDTH, EPD_HEIGHT, driver_config);
     driver->EPD_Init();
