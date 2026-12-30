@@ -170,6 +170,15 @@ inline int lastCharLen(const char* buf, int len, int minStart, uint32_t* cpOut) 
     return clen;
 }
 
+inline void putLE32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+inline uint32_t getLE32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 inline uint32_t readByteAt(File& f, uint32_t pos, bool& ok) {
     if (f.position() != pos) { ok = f.seek(pos); if (!ok) return 0; }
     int v = f.read();
@@ -280,7 +289,10 @@ void Reader::setLayoutOptimize(bool on) {
     if (layoutOptimize_ == on) return;
     layoutOptimize_ = on;
     // 当前页与预取页可能按旧开关排版，立即按新开关重排以保证整本一致
-    if (file && font) loadPageAtChapter(currentChapter, currentOffset);
+    if (file && font) {
+        loadPageAtChapter(currentChapter, currentOffset);
+        pageIndexReset(currentOffset, currentChapter);
+    }
 }
 
 uint16_t Reader::getCharWidth(uint32_t charCode) const {
@@ -596,6 +608,7 @@ void Reader::syncIndex() {
     }
     pageHistoryCount = 0;
     hasNextCache = false;
+    if (file) pageIndexReset(curPage.startOffset, currentChapter);
 }
 
 bool Reader::preparePage(uint32_t chapterIdx, uint32_t startOffset,
@@ -651,7 +664,7 @@ bool Reader::loadPageAtChapter(uint32_t chapterIdx, uint32_t offset) {
         curPage.chapterIndex = chapterIdx;
         currentChapter = chapterIdx;
         currentOffset = cStart;
-            pageHistoryCount = 0;
+        pageHistoryCount = 0;
         hasNextCache = false;
         prefetchForward();
         return true;
@@ -678,37 +691,116 @@ void Reader::pushPageHistory(uint32_t start, uint32_t chapter) {
     }
 }
 
-// ========== 有界反向锚定：按正向同一排版引擎递推重建页起点历史 ==========
-// 正向页边界链是确定性的：P(0)=章首，P(k)=preparePage(P(k-1)).endOffset。
-// 顺序阅读时每次 nextPage 将真实页起点压入固定 64 项历史栈，prevPage 精确弹栈
-// 并用 preparePage() 真实重排；跳转后栈空时从章首按同一 preparePage 递推重建，
-// 递推页数硬上界 512，故内存恒定、耗时毫秒级、无任何行网格假设或预测估算。
-bool Reader::fillPrevBatch() {
-    pageHistoryCount = 0;
-    uint32_t chIdx = currentChapter;
-    uint32_t target = curPage.startOffset;
-    uint32_t startLimit = chapterStartOf(chIdx);
-    if (target <= startLimit) {
-        if (chIdx == 0) return false;
-        chIdx--;
-        target = startLimit;
-        startLimit = chapterStartOf(chIdx);
-    }
-    if (target <= startLimit) return false;
-    uint32_t chEnd = chapterEndOf(chIdx);
+// ========== 页边界索引：SD 定长记录，O(1) 反向翻页，无章长上限 ==========
+// 正向每翻一页把真实页起点（startOffset + chapter）追加到 pages.idx；
+// 反向翻页从索引定点读取上一页起点，并用同一个 preparePage() 真实重排。
+// 内存仅常驻固定 64 项热栈，真相在 SD 上；不受章长/文件大小影响，
+// 无行网格假设、无预测估算，从第一页到最后一页再逐页回翻到第一页全程连续。
+String Reader::pageIndexPath() const {
+    return cacheDirPath() + "pages.idx";
+}
 
-    constexpr int MAX_REBUILD_PAGES = 512;
-    uint32_t off = startLimit;
-    uint32_t lastEnd = off;
-    for (int i = 0; i < MAX_REBUILD_PAGES && off < target; i++) {
-        CachedPage p;
-        if (!preparePage(chIdx, off, chEnd, p)) break;
-        pushPageHistory(off, chIdx);
-        lastEnd = p.endOffset;
-        if (lastEnd <= off) break;
-        off = lastEnd;
+void Reader::pageIndexClose() {
+    if (pageIndexFile) pageIndexFile.close();
+    pageIndexFile = File();
+    pageIndexCount = 0;
+    pageIndexPos = 0;
+}
+
+bool Reader::pageIndexReset(uint32_t startOffset, uint32_t chapter) {
+    pageIndexClose();
+    if (filePath.isEmpty()) return false;
+    String path = pageIndexPath();
+    SD_MMC.remove(path.c_str());
+    File f = SD_MMC.open(path.c_str(), FILE_WRITE);
+    if (!f) return false;
+    uint8_t hdr[PAGE_INDEX_HEADER];
+    memset(hdr, 0, sizeof(hdr));
+    putLE32(hdr + 0,  PAGE_INDEX_MAGIC);
+    putLE32(hdr + 4,  ChapterManager::CACHE_VERSION);
+    putLE32(hdr + 8,  fileSize);
+    putLE32(hdr + 12, chapterMgr.getFingerprint());
+    uint8_t rec[PAGE_INDEX_REC];
+    putLE32(rec + 0, startOffset);
+    putLE32(rec + 4, chapter);
+    bool ok = f.write(hdr, sizeof(hdr)) == sizeof(hdr) &&
+              f.write(rec, sizeof(rec)) == sizeof(rec);
+    if (!ok) { f.close(); return false; }
+    pageIndexFile = f;
+    pageIndexCount = 1;
+    pageIndexPos = 0;
+    return true;
+}
+
+bool Reader::pageIndexAppend(uint32_t startOffset, uint32_t chapter) {
+    if (!pageIndexFile) return pageIndexReset(startOffset, chapter);
+    uint32_t pos = PAGE_INDEX_HEADER + pageIndexCount * PAGE_INDEX_REC;
+    if (!pageIndexFile.seek(pos)) return pageIndexReset(startOffset, chapter);
+    uint8_t rec[PAGE_INDEX_REC];
+    putLE32(rec + 0, startOffset);
+    putLE32(rec + 4, chapter);
+    if (pageIndexFile.write(rec, sizeof(rec)) != sizeof(rec))
+        return pageIndexReset(startOffset, chapter);
+    pageIndexCount++;
+    pageIndexPos = pageIndexCount - 1;
+    return true;
+}
+
+bool Reader::pageIndexRead(uint32_t idx, uint32_t& startOffset, uint32_t& chapter) {
+    if (!pageIndexFile || idx >= pageIndexCount) return false;
+    if (!pageIndexFile.seek(PAGE_INDEX_HEADER + idx * PAGE_INDEX_REC)) return false;
+    uint8_t rec[PAGE_INDEX_REC];
+    if (pageIndexFile.read(rec, sizeof(rec)) != sizeof(rec)) return false;
+    startOffset = getLE32(rec + 0);
+    chapter     = getLE32(rec + 4);
+    return true;
+}
+
+bool Reader::pageIndexLoad(uint32_t curStart, uint32_t curChapter) {
+    (void)curChapter;
+    pageIndexClose();
+    if (filePath.isEmpty()) return false;
+    File f = SD_MMC.open(pageIndexPath().c_str(), FILE_READ);
+    uint8_t hdr[PAGE_INDEX_HEADER];
+    bool valid = f && f.read(hdr, sizeof(hdr)) == sizeof(hdr) &&
+                 getLE32(hdr + 0) == PAGE_INDEX_MAGIC &&
+                 getLE32(hdr + 4) == ChapterManager::CACHE_VERSION &&
+                 getLE32(hdr + 8) == fileSize &&
+                 getLE32(hdr + 12) == chapterMgr.getFingerprint();
+    size_t sz = valid ? f.size() : 0;
+    bool aligned = valid && sz >= PAGE_INDEX_HEADER &&
+                   (sz - PAGE_INDEX_HEADER) % PAGE_INDEX_REC == 0;
+    uint32_t cnt = aligned ? (uint32_t)((sz - PAGE_INDEX_HEADER) / PAGE_INDEX_REC) : 0;
+    if (!aligned || cnt == 0) {
+        if (f) f.close();
+        return pageIndexReset(curStart, curChapter);
     }
-    return pageHistoryCount > 0 && lastEnd == target;
+
+    // 页起点严格递增，二分定位当前页在链中的下标
+    uint32_t lo = 0, hi = cnt - 1, found = 0xFFFFFFFF;
+    while (lo <= hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (!f.seek(PAGE_INDEX_HEADER + mid * PAGE_INDEX_REC) ||
+            f.read(hdr, PAGE_INDEX_REC) != PAGE_INDEX_REC) break;
+        uint32_t off = getLE32(hdr);
+        if (off == curStart) { found = mid; break; }
+        if (off < curStart) lo = mid + 1;
+        else { if (mid == 0) break; hi = mid - 1; }
+    }
+    if (found == 0xFFFFFFFF) {
+        f.close();
+        return pageIndexReset(curStart, curChapter);
+    }
+    pageIndexFile = f;
+    pageIndexCount = cnt;
+    pageIndexPos = found;
+    uint32_t begin = (found > PAGE_HISTORY_CAP) ? (found - PAGE_HISTORY_CAP) : 0;
+    for (uint32_t i = begin; i < found; i++) {
+        uint32_t off = 0, ch = 0;
+        if (!pageIndexRead(i, off, ch)) break;
+        pushPageHistory(off, ch);
+    }
+    return true;
 }
 
 // ========== 打开/关闭（O(1)） ==========
@@ -735,6 +827,8 @@ bool Reader::open(const String &path, const lv_font_t *f,
     BKLOG("open: fileSize=%lu", fileSize);
 
     if (!SD_MMC.exists("/cache")) SD_MMC.mkdir("/cache");
+    String bookCache = cacheDirPath();
+    if (!SD_MMC.exists(bookCache)) SD_MMC.mkdir(bookCache);
     chapterMgr.bind(&file, filePath, fileSize);
     chapterMgr.attachOrStartIndex();
     if (progressCb) progressCb(1, 1);
@@ -755,6 +849,7 @@ bool Reader::open(const String &path, const lv_font_t *f,
     lastSaveTime = millis();
     lastSavedOffset = currentOffset;
     lastIndexEpoch = chapterMgr.getIndexEpoch();
+    pageIndexLoad(currentOffset, currentChapter);
     BKLOG("open: DONE ch=%u/%u offset=%lu", ch, chapterMgr.getCount(), currentOffset);
     return true;
 }
@@ -764,6 +859,7 @@ void Reader::close() {
         file.close();
         saveProgress();
     }
+    pageIndexClose();
     chapterMgr.unbind();
     curPage = CachedPage();
     nextPageCache = CachedPage();
@@ -783,31 +879,39 @@ void Reader::close() {
 bool Reader::nextPage() {
     if (!file) return false;
     syncIndex();
+    PageMark oldMark{curPage.startOffset, currentChapter};
+    bool advanced = false, crossed = false, needPrefetch = false;
     if (hasNextCache) {
-        pushPageHistory(curPage.startOffset, currentChapter);
         curPage = std::move(nextPageCache);
         hasNextCache = false;
+        advanced = true;
+        needPrefetch = true;
     } else {
+        uint32_t cEnd = chapterEndOf(currentChapter);
         uint32_t nextOff = curPage.endOffset;
-        if (nextOff >= chapterEndOf(currentChapter)) {
+        if (nextOff >= cEnd) {
             uint32_t nextCh = currentChapter + 1;
             if (nextCh >= chapterMgr.getCount()) return false;
-            PageMark oldMark{curPage.startOffset, currentChapter};
-            if (!loadPageAtChapter(nextCh, chapterStartOf(nextCh))) return false;
-            pushPageHistory(oldMark.start, oldMark.chapter);
-            currentPageInChapter = 0;
-            maybeAutoSave();
-            return true;
+            advanced = loadPageAtChapter(nextCh, chapterStartOf(nextCh));
+            crossed = advanced;
+        } else {
+            CachedPage page;
+            if (preparePage(currentChapter, nextOff, cEnd, page)) {
+                curPage = std::move(page);
+                advanced = true;
+                needPrefetch = true;
+            }
         }
-        CachedPage page;
-        if (!preparePage(currentChapter, nextOff, chapterEndOf(currentChapter), page)) return false;
-        pushPageHistory(curPage.startOffset, currentChapter);
-        curPage = std::move(page);
-        prefetchForward();
     }
+    if (!advanced) return false;
+    pushPageHistory(oldMark.start, oldMark.chapter);
+    if (pageIndexPos + 1 < pageIndexCount) pageIndexPos++;
+    else pageIndexAppend(curPage.startOffset, currentChapter);
     currentChapter = curPage.chapterIndex;
     currentOffset = curPage.startOffset;
-    currentPageInChapter++;
+    if (crossed) currentPageInChapter = 0;
+    else currentPageInChapter++;
+    if (needPrefetch) prefetchForward();
     maybeAutoSave();
     return true;
 }
@@ -815,10 +919,22 @@ bool Reader::nextPage() {
 bool Reader::prevPage() {
     if (!file) return false;
     syncIndex();
-    if (pageHistoryCount == 0 && !fillPrevBatch()) return false;
-    PageMark mark = pageHistory[--pageHistoryCount];
+    PageMark mark;
+    bool fromHotStack = (pageHistoryCount > 0);
+    if (fromHotStack) {
+        mark = pageHistory[pageHistoryCount - 1];
+    } else if (pageIndexPos > 0) {
+        uint32_t off = 0, ch = 0;
+        if (!pageIndexRead(pageIndexPos - 1, off, ch)) return false;
+        mark.start = off;
+        mark.chapter = ch;
+    } else {
+        return false;
+    }
     CachedPage page;
     if (!preparePage(mark.chapter, mark.start, chapterEndOf(mark.chapter), page)) return false;
+    if (fromHotStack) pageHistoryCount--;
+    if (pageIndexPos > 0) pageIndexPos--;
     nextPageCache = std::move(curPage);
     hasNextCache = true;
     curPage = std::move(page);
@@ -836,6 +952,7 @@ bool Reader::jumpToOffset(uint32_t byteOffset) {
     syncIndex();
     uint32_t ch = chapterMgr.getCurrentIndex(byteOffset);
     if (!loadPageAtChapter(ch, byteOffset)) return false;
+    pageIndexReset(currentOffset, currentChapter);
     currentPageInChapter = 0;
     maybeAutoSave();
     return true;
@@ -846,6 +963,7 @@ bool Reader::jumpToChapter(uint32_t chapterIndex) {
     syncIndex();
     if (chapterIndex >= chapterMgr.getCount()) return false;
     if (!loadPageAtChapter(chapterIndex, chapterStartOf(chapterIndex))) return false;
+    pageIndexReset(currentOffset, currentChapter);
     currentPageInChapter = 0;
     maybeAutoSave();
     return true;
@@ -856,14 +974,6 @@ bool Reader::jumpToChapter(uint32_t chapterIndex) {
 // 写 .tmp 并刷盘后再替换目标；断电最多留下未替换的 .tmp 或完整旧文件。
 namespace {
 constexpr uint32_t PROG_MAGIC = 0x50524731u;  // "PRG1"
-inline void putLE32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
-inline uint32_t getLE32(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 inline uint32_t progChecksum(uint32_t off) {
     return PROG_MAGIC ^ off ^ ~off ^ 0x9E3779B9u;
 }

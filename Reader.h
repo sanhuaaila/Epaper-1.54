@@ -118,22 +118,36 @@ private:
                      uint32_t endOffset, CachedPage& out);
     bool loadPageAtChapter(uint32_t chapterIdx, uint32_t offset);
     void prefetchForward();
-    bool fillPrevBatch();
     uint32_t chapterStartOf(uint32_t chapterIdx) const;
     uint32_t chapterEndOf(uint32_t chapterIdx) const;
     void syncIndex();
+
+    // ========== 页边界索引：SD 定长记录，O(1) 反向翻页，无章长上限 ==========
+    String pageIndexPath() const;
+    bool pageIndexReset(uint32_t startOffset, uint32_t chapter);
+    bool pageIndexAppend(uint32_t startOffset, uint32_t chapter);
+    bool pageIndexRead(uint32_t idx, uint32_t& startOffset, uint32_t& chapter);
+    bool pageIndexLoad(uint32_t curStart, uint32_t curChapter);
+    void pageIndexClose();
 
     CachedPage curPage;
     CachedPage nextPageCache;
     bool hasNextCache = false;
 
-    // 有界页起点历史（固定 64 项，约 512B）：正向翻页压栈，反向精确弹栈重排；
-    // 栈空时从章首按同一 preparePage 递推重建，避免任何行网格假设或预测估算。
+    // 页起点热栈（固定 64 项，约 512B）：SD 页边界索引的内存缓存，加速顺序正反翻页；
+    // 真相在 SD 定长索引（16B 头 + 8B/页），栈空时直接 O(1) 读索引，不依赖章长上限或行网格假设。
     static constexpr int PAGE_HISTORY_CAP = 64;
+    static constexpr uint32_t PAGE_INDEX_MAGIC  = 0x50494731u;  // "PIG1"
+    static constexpr uint32_t PAGE_INDEX_HEADER = 16;
+    static constexpr uint32_t PAGE_INDEX_REC    = 8;
     struct PageMark { uint32_t start; uint32_t chapter; };
     PageMark pageHistory[PAGE_HISTORY_CAP];
     int pageHistoryCount = 0;
     void pushPageHistory(uint32_t start, uint32_t chapter);
+
+    File     pageIndexFile;
+    uint32_t pageIndexCount = 0;
+    uint32_t pageIndexPos   = 0;
 
     // ========== 路径与进度 ==========
     String cacheDirPath() const;

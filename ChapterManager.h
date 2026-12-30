@@ -29,7 +29,7 @@ public:
         uint32_t total   = 0;      // 文件总字节
     };
 
-    static constexpr uint32_t CACHE_VERSION      = 6;
+    static constexpr uint32_t CACHE_VERSION      = 7;
     static constexpr uint32_t SEGMENT_SIZE       = 32 * 1024;
     static constexpr uint32_t INDEX_HEADER_SIZE  = 64;
     static constexpr uint32_t RECORD_SIZE        = 80;
@@ -55,6 +55,7 @@ public:
     // 供 UI 主循环低频轮询（零 LVGL 调用）；后台完成时自动热挂载真实索引
     IndexStatus getIndexStatus();
     uint32_t getIndexEpoch() const { return indexEpoch; }
+    uint32_t getFingerprint() const { return fingerprint_; }
 
     // O(1) 查询
     uint32_t    getCount() const;

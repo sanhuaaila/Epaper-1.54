@@ -226,7 +226,14 @@ TitleMatch classifyTitle(const uint8_t* p, int len, uint8_t mask) {
             }
             if (close > open) {
                 TitleMatch inner = classifyTitle(p + open, close - open, (uint8_t)((1 << G_DI) | (1 << G_EN) | (1 << G_SPEC)));
-                if (inner.group) return inner;
+                if (inner.group) {
+                    // 括号标题是独立格式：采样锁定 G_BRACK 后，全量只用括号格式判定，
+                    // 不会把正文或裸「第N章」误判为章节。
+                    TitleMatch m;
+                    m.group = G_BRACK;
+                    m.number = inner.number;
+                    return m;
+                }
             }
         }
     }
@@ -414,8 +421,6 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
         uint32_t count[5] = {};
         uint32_t uniqueNums[5][32] = {};
         uint32_t uniqueCnt[5] = {};
-        float    scores[5] = {};
-        uint32_t brackCount = 0;
         uint32_t tocStreak = 0, nonTocStreak = 0;
         bool     inToc = false;
 
@@ -438,8 +443,6 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
             if (!m.group) continue;
             int gi = m.group;
             count[gi]++;
-            if (ls.len >= 6 && lp[0] == 0xE3 && lp[1] == 0x80 && lp[2] == 0x90) brackCount++;
-            else if (lp[0] == '[') brackCount++;
             if (m.number > 0) {
                 bool seen = false;
                 for (uint32_t k = 0; k < uniqueCnt[gi] && k < 32; k++) {
@@ -450,8 +453,8 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
         }
         if (ls.readFailed) break;
 
-        // 评分：count × 组权重 × 唯一率
-        static const float WEIGHT[5] = { 0.0f, 1.5f, 2.0f, 1.2f, 1.0f };
+        // 评分：count × 组权重 × 唯一率；只锁定得分最高的单一标题格式
+        static const float WEIGHT[5] = { 0.0f, 1.5f, 2.0f, 1.2f, 2.0f };
         float best = 0;
         int bestGi = -1;
         for (int gi = 1; gi < 5; gi++) {
@@ -462,21 +465,14 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
                 uniq = (r >= 0.5f) ? 1.0f : 0.3f;
             }
             float score = count[gi] * WEIGHT[gi] * uniq;
-            scores[gi] = score;
             CHLOG("pass%d G%d count=%u unique=%u score=%.1f", pass, gi, count[gi], uniqueCnt[gi], score);
             if (score > best) { best = score; bestGi = gi; }
         }
         if (bestGi >= 0 && best >= 2.0f) {
-            // 采样得分显著的组全部纳入，避免多格式混排书籍后半段章节漏识别
-            uint8_t mask = 0;
-            for (int gi = 1; gi < 5; gi++) {
-                if (scores[gi] >= 2.0f) mask |= (uint8_t)(1 << gi);
-            }
-            // 【第N章】在 classifyTitle 中归入内部组，必须同时置位 G_BRACK 才能全量识别
-            if (brackCount >= 1) mask |= (uint8_t)(1 << G_BRACK);
-            res.mask = mask;
+            // 全书只用这一种格式判定，避免正文里偶发的其他形式被误判为章节
+            res.mask = (uint8_t)(1 << bestGi);
             res.found = true;
-            CHLOG("pattern locked mask=0x%02X", res.mask);
+            CHLOG("pattern locked single group=G%d mask=0x%02X", bestGi, res.mask);
             return res;
         }
         if (fileSize <= 256 * 1024) break;
