@@ -4,11 +4,11 @@
 #include "src/codec_board/codec_init.h"
 #include "src/esp_codec_dev/include/esp_codec_dev.h"
 #include <stdio.h>
-#include <assert.h>
+
 
 static esp_codec_dev_handle_t playback = NULL;
 
-void audio_bsp_init(void) {
+bool audio_bsp_init(void) {
     printf("[AUDIO] init: board type %s\n", BOARD_PROFILE_NAME);
     set_codec_board_type(BOARD_PROFILE_NAME);
 
@@ -19,10 +19,19 @@ void audio_bsp_init(void) {
         .reuse_dev = false,
     };
     printf("[AUDIO] init: calling init_codec\n");
-    ESP_ERROR_CHECK(init_codec(&codec_cfg));
+    esp_err_t err = init_codec(&codec_cfg);
+    if (err != ESP_OK) {
+        printf("[AUDIO] init: init_codec failed (%d)\n", (int)err);
+        playback = NULL;
+        return false;
+    }
     playback = get_playback_handle();
-    assert(playback != NULL);
+    if (!playback) {
+        printf("[AUDIO] init: no playback handle\n");
+        return false;
+    }
     printf("[AUDIO] init: playback handle=%p\n", playback);
+    return true;
 }
 
 void audio_set_volume(uint8_t vol) {

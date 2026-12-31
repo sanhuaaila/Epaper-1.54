@@ -69,8 +69,8 @@ static int _i2c_init(uint8_t port)
     i2c_bus_config.i2c_port = port;
     i2c_bus_config.scl_io_num = i2c_pin.scl;
     i2c_bus_config.sda_io_num = i2c_pin.sda;
-    i2c_bus_config.glitch_ignore_cnt = 7;
-    i2c_bus_config.flags.enable_internal_pullup = true;
+    i2c_bus_config.glitch_ignore_cnt = I2C_GLITCH_IGNORE_CNT;
+    i2c_bus_config.flags.enable_internal_pullup = (I2C_INTERNAL_PULLUP != 0);
     ret = i2c_new_master_bus(&i2c_bus_config, &i2c_bus_handle[port]);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "failed to initialize I2C master bus port %d", port);

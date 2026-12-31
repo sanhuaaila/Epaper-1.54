@@ -65,10 +65,10 @@
 
 #else       /*LV_MEM_CUSTOM*/
     #define LV_MEM_CUSTOM_INCLUDE <esp_heap_caps.h>   /*Header for the dynamic memory function*/
-    /* Prefer PSRAM; fall back to DRAM if PSRAM is exhausted */
+    /* Prefer PSRAM; fall back to internal 8-bit heap */
     static inline void* lvgl_custom_alloc(size_t size) {
         void* ptr = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        return ptr ? ptr : malloc(size);
+        return ptr ? ptr : heap_caps_malloc(size, MALLOC_CAP_8BIT);
     }
     static inline void* lvgl_custom_realloc(void* ptr, size_t size) {
         if (!ptr) {
@@ -76,17 +76,17 @@
         }
         void* new_ptr = heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (new_ptr) return new_ptr;
-        // PSRAM realloc 失败，手动分配新块并迁移数据
-        // ESP-IDF 保证 heap_caps_realloc 失败时原内存块不变
+        // PSRAM realloc 失败：按实际已分配大小迁移（不能按新 size 拷贝，会越界读）
+        size_t old_size = heap_caps_get_allocated_size(ptr);
         new_ptr = lvgl_custom_alloc(size);
         if (new_ptr) {
-            memcpy(new_ptr, ptr, size);
-            free(ptr);
+            memcpy(new_ptr, ptr, old_size < size ? old_size : size);
+            heap_caps_free(ptr);
         }
         return new_ptr;
     }
     #define LV_MEM_CUSTOM_ALLOC   lvgl_custom_alloc
-    #define LV_MEM_CUSTOM_FREE    free
+    #define LV_MEM_CUSTOM_FREE    heap_caps_free
     #define LV_MEM_CUSTOM_REALLOC lvgl_custom_realloc
 #endif     /*LV_MEM_CUSTOM*/
 
@@ -398,7 +398,7 @@
 #define LV_FONT_MONTSERRAT_26 0
 #define LV_FONT_MONTSERRAT_28 0
 #define LV_FONT_MONTSERRAT_30 0
-#define LV_FONT_MONTSERRAT_32 0
+#define LV_FONT_MONTSERRAT_32 1
 #define LV_FONT_MONTSERRAT_34 0
 #define LV_FONT_MONTSERRAT_36 0
 #define LV_FONT_MONTSERRAT_38 0

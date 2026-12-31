@@ -29,6 +29,8 @@ static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t 
         for (int xByte = 0; xByte < BPR; xByte++) {
             uint8_t byteVal = 0xFF;
             for (int bit = 0; bit < 8; bit++) {
+                int x = xByte * 8 + bit;
+                if (x >= EPD_WIDTH) break;
                 if (pixel->full == 0) byteVal &= ~(1 << (7 - bit));
                 pixel++;
             }
@@ -58,7 +60,7 @@ void lvgl_port_init(void) {
     driver_config.mosi = EPD_MOSI_PIN;
     driver_config.scl = EPD_SCK_PIN;
     driver_config.spi_host = EPD_SPI_NUM;
-    driver_config.buffer_len = EPD_WIDTH * EPD_HEIGHT * EPD_BPP / 8;
+    driver_config.buffer_len = ((EPD_WIDTH * EPD_BPP + 7) / 8) * EPD_HEIGHT;
 
     driver = new epaper_driver_display(EPD_WIDTH, EPD_HEIGHT, driver_config);
     driver->EPD_Init();
@@ -69,7 +71,12 @@ void lvgl_port_init(void) {
     lv_init();
 
     size_t buf_size = EPD_WIDTH * EPD_HEIGHT * sizeof(lv_color_t);
-    buf1 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#if EPD_BUFFER_IN_PSRAM
+    const uint32_t buf_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#else
+    const uint32_t buf_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
+    buf1 = (lv_color_t *)heap_caps_malloc(buf_size, buf_caps);
     if (!buf1) {
         Serial.println("[FATAL] Cannot allocate LVGL display buffer, restarting");
         delay(2000);

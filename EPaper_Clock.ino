@@ -19,6 +19,40 @@
 #include <WebServer.h>
 #include <time.h>
 #include "AppUI.h"
+#include "TextImport.h"
+
+// 主循环任务栈：Reader 实测排版使用约 2KB 行缓冲，叠加 LVGL/字体回调/UI 构建需要余量
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+// ============================================================
+// 硬件配置静态校验：所有实际使用的 GPIO 必须在 0..48 且互不冲突
+// ============================================================
+namespace hwcfg {
+constexpr int kMaxGpio = 48;
+constexpr int kUsedPins[] = {
+    EPD_SCK_PIN, EPD_MOSI_PIN, EPD_CS_PIN, EPD_DC_PIN, EPD_RST_PIN, EPD_BUSY_PIN,
+    EPD_PWR_PIN, AUDIO_PWR_PIN, VBAT_PWR_PIN,
+    BUTTON_PWR, BUTTON_BOOT,
+    SDMMC_CLK, SDMMC_CMD, SDMMC_D0,
+    BAT_ADC_PIN,
+    I2C_SDA_PIN, I2C_SCL_PIN,
+    AUDIO_PA_PIN, AUDIO_I2S_BCLK_PIN, AUDIO_I2S_WS_PIN, AUDIO_I2S_DOUT_PIN,
+    AUDIO_I2S_DIN_PIN, AUDIO_I2S_MCLK_PIN,
+};
+constexpr int kUsedPinCount = (int)(sizeof(kUsedPins) / sizeof(kUsedPins[0]));
+constexpr bool pinsValid() {
+    for (int i = 0; i < kUsedPinCount; i++) {
+        if (kUsedPins[i] < 0 || kUsedPins[i] > kMaxGpio) return false;
+        for (int j = i + 1; j < kUsedPinCount; j++) {
+            if (kUsedPins[i] == kUsedPins[j]) return false;
+        }
+    }
+    return true;
+}
+static_assert(pinsValid(), "pins_config.h: GPIO 越界或引脚冲突");
+static_assert(EPD_WIDTH > 0 && EPD_HEIGHT > 0 && EPD_BPP == 1, "pins_config.h: 屏幕参数非法");
+static_assert(EPD_BUSY_ACTIVE_LEVEL == 0 || EPD_BUSY_ACTIVE_LEVEL == 1, "pins_config.h: BUSY 有效电平非法");
+}
 
 // ============================================================
 // 按键处理器：只设置事件标志，不直接触发回调
@@ -203,8 +237,12 @@ bool audioInitialized = false;
 static void ensureAudioInit() {
     if (audioInitialized) return;
     get_power_handle()->POWER_Audio_ON();
-    musicPlayer.init();
-    audioInitialized = true;
+    // Codec/I2S 初始化失败时保持未初始化状态（不 abort），后续功能退化为静音
+    audioInitialized = musicPlayer.init();
+    if (!audioInitialized) {
+        get_power_handle()->POWER_Audio_OFF();
+        Serial.println("[AUDIO] init failed, music disabled");
+    }
 }
 
 // 非阻塞 toast 覆盖层（替代 vTaskDelay 阻塞方式）
@@ -253,6 +291,53 @@ void displayCurrentPage();
 void processKeyEvents();
 void updateMenuSelection();
 void updateBatteryDisplay();
+
+// ========== 锁屏进出（统一 SD/字体/后台任务生命周期） ==========
+// 进入锁屏：必须先渲染屏保（依赖 SD 与字体），再释放全部持有 SD 句柄的任务/对象并卸载 FATFS
+static void enterLockScreen() {
+    currentState = STATE_LOCKSCREEN;
+    lockScreenStartTime = millis();
+    lockScreenLowPower = false;
+    loadScreenSaver();
+    // 以下顺序固定：先停后台任务并关闭所有文件句柄，最后才能 SD_MMC.end()
+    if (musicPlayer.isPlaying()) musicPlayer.stop();
+    TextImport::cancelImport();
+    reader.close();                       // 关闭书籍/页索引/章节索引并取消后台索引任务
+    TTFont::instance().unload();          // 关闭字体文件句柄
+    if (sdMounted) {
+        SD_MMC.end();
+        sdMounted = false;
+    }
+}
+
+// 退出锁屏：恢复供电、重新初始化掉电丢失配置的 EPD、重挂 SD 并重载字体
+static void resumeFromLockScreen() {
+    lockScreenLowPower = false;
+    setPowerMode(false);
+    board_power_bsp_t *p = get_power_handle();
+    p->POWER_EPD_ON();
+    p->POWER_Audio_ON();
+    p->VBAT_POWER_ON();
+    epaper_driver_display *drv = get_driver_handle();
+    drv->EPD_Init();
+    drv->EPD_Clear();
+    drv->EPD_DisplayPartBaseImage();
+    drv->EPD_Init_Partial();
+    audioInitialized = false;
+    if (!sdMounted) {
+        sdMounted = mountSDCard();
+        if (sdMounted) {
+            TTFont::scanFonts(availableFonts);
+            if (settingsFontPath.isEmpty() || !SD_MMC.exists(settingsFontPath)) {
+                settingsFontPath = TTFont::defaultFontPath();
+            }
+            if (!settingsFontPath.isEmpty()) {
+                TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
+            }
+            scanBookshelf();
+        }
+    }
+}
 
 // 功率管理
 static void setPowerMode(bool highPerf) {
@@ -362,10 +447,12 @@ static void performShutdown() {
     lv_scr_load(shutdownPage);
     lv_refr_now(NULL);
     delay(800);
-    // 必须先停止音乐播放任务：music task 在后台从 SD 卡读取数据，
-    // 若先 SD_MMC.end() 会导致任务读取已卸载的 FATFS 触发崩溃
+    // 停止所有后台任务并关闭持有 SD 句柄的对象，最后才能卸载 FATFS
+    if (wifiAPStarted) stopWiFiMode();
     if (musicPlayer.isPlaying()) musicPlayer.stop();
-    if (reader.isOpen()) reader.close();
+    TextImport::cancelImport();
+    reader.close();
+    TTFont::instance().unload();
     if (sdMounted) { SD_MMC.end(); sdMounted = false; }
     delay(50);
     driver->EPD_Init();
@@ -402,26 +489,7 @@ static void checkAlarmFire() {
 
     // 如果在锁屏状态，先唤醒（恢复电源、EPD、SD）
     if (currentState == STATE_LOCKSCREEN) {
-        lockScreenLowPower = false;
-        setPowerMode(false);
-        board_power_bsp_t *p = get_power_handle();
-        p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON();
-        epaper_driver_display *drv = get_driver_handle();
-        drv->EPD_Init();
-        drv->EPD_Clear();
-        drv->EPD_DisplayPartBaseImage();
-        drv->EPD_Init_Partial();
-        audioInitialized = false;
-        if (!sdMounted) {
-            sdMounted = mountSDCard();
-            if (sdMounted) {
-                if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
-                if (!settingsFontPath.isEmpty()) {
-                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
-                }
-                scanBookshelf();
-            }
-        }
+        resumeFromLockScreen();
     }
 
     // 显示闹钟响起页面
@@ -742,15 +810,7 @@ void loop() {
     // 自动锁屏：仅主界面 settingsAutoLockMs 无操作后触发
     if (currentState == STATE_MAIN && hasScreenSaver && settingsAutoLockMs > 0) {
         if (elapsed(lastActivityTime) > settingsAutoLockMs) {
-            currentState = STATE_LOCKSCREEN;
-            lockScreenStartTime = millis();  // 记录锁屏开始时间
-            loadScreenSaver();
-            // 先停音乐再卸载 SD：music task 后台读取 SD，若先 end 会触发 FATFS 崩溃
-            if (musicPlayer.isPlaying()) musicPlayer.stop();
-            if (sdMounted) {
-                SD_MMC.end();
-                sdMounted = false;
-            }
+            enterLockScreen();
         }
     }
 
@@ -809,43 +869,21 @@ static void handlePwrShortPress() {
         if (helpTotalPages > 0 && helpCurrentPage < helpTotalPages - 1) {
             helpCurrentPage++;
             createHelpPage();
+            lv_scr_load(helpPage);
             lv_refr_now(NULL);
             lvgl_port_force_full_refresh();
-            lv_scr_load(helpPage);
         } else {
             currentState = STATE_MAIN;
             createMainPage();
+            lv_scr_load(mainPage);
             lv_refr_now(NULL);
             lvgl_port_force_full_refresh();
-            lv_scr_load(mainPage);
         }
         break;
     case STATE_LOCKSCREEN:
         currentState = STATE_MAIN;
-        // 恢复供电和 CPU 频率
-        lockScreenLowPower = false;
-        setPowerMode(false);
-        {
-            board_power_bsp_t *p = get_power_handle();
-            p->POWER_EPD_ON(); p->POWER_Audio_ON(); p->VBAT_POWER_ON();
-            // SSD1681 断电后 LUT/RAM/配置寄存器与 Base Image 全部丢失，需重新初始化
-            epaper_driver_display *drv = get_driver_handle();
-            drv->EPD_Init();
-            drv->EPD_Clear();
-            drv->EPD_DisplayPartBaseImage();
-            drv->EPD_Init_Partial();
-            audioInitialized = false;
-        }
-        if (!sdMounted) {
-            sdMounted = mountSDCard();
-            if (sdMounted) {
-                if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
-                if (!settingsFontPath.isEmpty()) {
-                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
-                }
-                scanBookshelf();
-            }
-        }
+        // 恢复供电/CPU、重新初始化 EPD、重挂 SD 并重载字体
+        resumeFromLockScreen();
         createMainPage();
         lv_scr_load(mainPage);
         lv_refr_now(NULL);
@@ -1202,6 +1240,25 @@ static void handlePwrLongPress() {
             Serial.printf("[BOOK] path='%s' len=%d\n", bookPath.c_str(), bookPath.length());
             Serial.printf("[BOOK] SD.exists(path)=%d\n", SD_MMC.exists(bookPath));
             Serial.printf("[BOOK] freeHeap=%u freePsram=%u\n", ESP.getFreeHeap(), ESP.getFreePsram());
+            // 若该书的后台编码转换尚未完成，先等待其原子替换结束，避免读写同一文件
+            if (TextImport::isRunning() && TextImport::currentPath() == bookPath) {
+                lv_obj_t *convPage = lv_obj_create(NULL);
+                lv_obj_set_size(convPage, SCREEN_WIDTH, SCREEN_HEIGHT);
+                lv_obj_set_style_bg_color(convPage, lv_color_white(), 0);
+                lv_obj_t *convLbl = lv_label_create(convPage);
+                lv_obj_set_style_text_font(convLbl, &APP_FONT, 0);
+                lv_obj_set_style_text_color(convLbl, lv_color_black(), 0);
+                lv_label_set_text(convLbl, "正在转换文本...");
+                lv_obj_center(convLbl);
+                lv_scr_load(convPage);
+                lv_refr_now(NULL);
+                while (TextImport::isRunning()) {
+                    lv_timer_handler();
+                    delay(20);
+                }
+                lv_obj_del(convPage);
+                scanBookshelf();
+            }
             // O(1) 打开：指纹校验 + 单页排版；章节索引由后台任务增量构建，不阻塞主链路
             setPowerMode(true);
             bool opened = reader.open(bookPath, &APP_FONT,
@@ -1292,9 +1349,9 @@ static void handlePwrLongPress() {
                 currentState = STATE_READER;
                 createReaderPage();
                 displayCurrentPage();
+                lv_scr_load(readerPage);
                 lv_refr_now(NULL);
                 lvgl_port_force_full_refresh();
-                lv_scr_load(readerPage);
             }
         }
         break;
@@ -1367,13 +1424,7 @@ static void handleBootShortPress() {
         break;
     case STATE_MAIN:
         if (hasScreenSaver) {
-            currentState = STATE_LOCKSCREEN;
-            loadScreenSaver();
-            lv_refr_now(NULL);
-            lvgl_port_force_full_refresh();
-            // 先停音乐再卸载 SD：music task 后台读取 SD，若先 end 会触发 FATFS 崩溃
-            if (musicPlayer.isPlaying()) musicPlayer.stop();
-            if (sdMounted) { SD_MMC.end(); sdMounted = false; }
+            enterLockScreen();
         }
         break;
     case STATE_SELECT:
@@ -1527,9 +1578,9 @@ static void handleBootLongPress() {
         currentState = STATE_SETTINGS;
         settingsSelectedIndex = 0;
         createSettingsPage();
+        lv_scr_load(settingsPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        lv_scr_load(settingsPage);
         break;
     case STATE_FONT_SETUP:
     case STATE_TRANSFER:
@@ -1539,9 +1590,9 @@ static void handleBootLongPress() {
         currentState = STATE_SETTINGS;
         settingsSelectedIndex = 0;
         createSettingsPage();
+        lv_scr_load(settingsPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        lv_scr_load(settingsPage);
         break;
     case STATE_MUSIC_MAIN:
         // BOOT 长按：返回选择页
@@ -1576,9 +1627,9 @@ static void handleBootLongPress() {
     case STATE_HELP:
         currentState = STATE_MAIN;
         createMainPage();
+        lv_scr_load(mainPage);
         lv_refr_now(NULL);
         lvgl_port_force_full_refresh();
-        lv_scr_load(mainPage);
         if (helpPage && lv_scr_act() != helpPage) { lv_obj_del(helpPage); helpPage = NULL; }
         break;
     case STATE_BOOKMARK:
@@ -1641,8 +1692,9 @@ bool mountSDCard() {
     if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
         return false;
     }
-    // 引脚、1-bit 模式、挂载点与频率全部来自 pins_config.h
-    return SD_MMC.begin(SD_MOUNT_POINT, SD_MODE_1BIT, false, SD_FREQ_MHZ * 1000);
+    // 引脚、1-bit 模式、挂载点、频率与最大打开文件数全部来自 pins_config.h
+    return SD_MMC.begin(SD_MOUNT_POINT, SD_MODE_1BIT, false,
+                        SD_FREQ_MHZ * 1000, SD_MAX_OPEN_FILES);
 }
 
 void scanBookshelf() {

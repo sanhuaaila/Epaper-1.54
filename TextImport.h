@@ -41,6 +41,12 @@ public:
     // 启动后台流式导入（单任务所有权，重复调用会取消前一次任务）
     static void startImport(const String& path);
 
+    // 取消后台导入并等待任务退出（SD 卡卸载/关机/锁屏前调用）
+    static void cancelImport();
+    static bool isRunning();
+    // 正在转换的文件路径（未运行时返回空串），用于打开书籍前避免并发读写同一文件
+    static String currentPath();
+
     static Status getStatus();
 
     // 纯函数：按编码从字节流解码一个 Unicode 码点，used 为消费字节数（≥1）

@@ -56,7 +56,8 @@
 #define EPD_BUSY_PIN            8
 #define EPD_SPI_CLOCK_HZ        (20 * 1000 * 1000)
 #define EPD_BUSY_ACTIVE_LEVEL   1               // BUSY=1 表示忙
-#define EPD_BUFFER_IN_PSRAM     1               // 帧缓冲/显示缓冲分配在 PSRAM
+#define EPD_BUSY_TIMEOUT_MS     5000            // BUSY 超时（硬件故障保护）
+#define EPD_BUFFER_IN_PSRAM     1               // LVGL 绘制缓冲分配在 PSRAM（EPD 帧缓冲固定内部 DMA 内存）
 
 // ============================================================
 // 电源控制引脚与有效电平（0=低有效，1=高有效）
@@ -94,6 +95,7 @@
 #define SD_MOUNT_POINT          "/sdcard"
 #define SD_MODE_1BIT            true            // 仅接 D0/CLK/CMD 三线
 #define SD_FREQ_MHZ             20              // 初始化与运行频率
+#define SD_MAX_OPEN_FILES       16              // 同时打开文件句柄上限（字体/书籍/页索引/章节索引/音乐/配置）
 
 // SD 卡目录与文件路径（存储布局，换卡/改目录时只需修改本段）
 #define SD_DIR_BOOK             "/book"
@@ -113,6 +115,7 @@
 // ============================================================
 // 电池电压 ADC 与放电曲线（3.7V 锂电，分压比 2.0）
 // ============================================================
+#define BAT_ADC_PIN             4               // ESP32-S3 ADC1_CH3 固定对应 GPIO4（分压采样脚）
 #define BAT_ADC_UNIT            BOARD_ADC_UNIT_1
 #define BAT_ADC_CHANNEL         BOARD_ADC_CHANNEL_3
 #define BAT_ADC_ATTEN           BOARD_ADC_ATTEN_DB_12

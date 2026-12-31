@@ -3,6 +3,7 @@
 #include "text_encoding_tables.h"
 #include <atomic>
 #include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -93,7 +94,8 @@ inline bool isCommonHanzi(uint32_t cp) {
 
 // 单任务后台转换：独立 File 句柄，分片让出 CPU 并喂狗，零 LVGL 调用
 void importTask(void* arg) {
-    String path = g_imp.path;
+    // 只读引用：路径在任务启动前写入且运行期间不变，避免跨核 String 引用计数竞争
+    const String& path = g_imp.path;
     TextImport::Encoding enc = g_imp.encoding.load();
     IMPLOG("start '%s' enc=%s", path.c_str(), TextImport::encodingName(enc));
 
@@ -117,7 +119,7 @@ void importTask(void* arg) {
     File out = SD_MMC.open(tmpPath.c_str(), FILE_WRITE);
     if (!in || !out) {
         if (in) in.close();
-        if (out) out.close();
+            if (out) out.close();
         SD_MMC.remove(tmpPath.c_str());
         g_imp.done.store(true);
         g_imp.running.store(false);
@@ -127,7 +129,9 @@ void importTask(void* arg) {
     }
 
     uint8_t* rbuf = (uint8_t*)heap_caps_malloc(READ_CHUNK + 8, MALLOC_CAP_SPIRAM);
+    if (!rbuf) rbuf = (uint8_t*)heap_caps_malloc(READ_CHUNK + 8, MALLOC_CAP_8BIT);
     uint8_t* wbuf = (uint8_t*)heap_caps_malloc(WRITE_FLUSH + 16, MALLOC_CAP_SPIRAM);
+    if (!wbuf) wbuf = (uint8_t*)heap_caps_malloc(WRITE_FLUSH + 16, MALLOC_CAP_8BIT);
     if (!rbuf || !wbuf) {
         if (rbuf) heap_caps_free(rbuf);
         if (wbuf) heap_caps_free(wbuf);
@@ -304,8 +308,18 @@ void importTask(void* arg) {
 TextImport::Encoding TextImport::detect(const String& path) {
     File f = SD_MMC.open(path.c_str(), FILE_READ);
     if (!f) return Encoding::UNKNOWN;
-    uint8_t buf[SAMPLE_LIMIT];
-    size_t n = f.read(buf, sizeof(buf));
+    // 采样缓冲 64KB 不能放在主循环 8KB 栈上（会静默踩坏堆内存）；优先 PSRAM，其次内部堆
+    struct SampleBuffer {
+        uint8_t* data = nullptr;
+        SampleBuffer() {
+            data = (uint8_t*)heap_caps_malloc(SAMPLE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!data) data = (uint8_t*)heap_caps_malloc(SAMPLE_LIMIT, MALLOC_CAP_8BIT);
+        }
+        ~SampleBuffer() { if (data) heap_caps_free(data); }
+    } sb;
+    if (!sb.data) return Encoding::UTF8;   // 无法采样时按原样 UTF-8 处理，绝不改写原文件
+    uint8_t* buf = sb.data;
+    size_t n = f.read(buf, SAMPLE_LIMIT);
     f.close();
     if (n == 0) return Encoding::UTF8;
 
@@ -458,8 +472,12 @@ const char* TextImport::encodingName(Encoding enc) {
 
 void TextImport::startImport(const String& path) {
     g_imp.cancel.store(true);
-    // 单任务所有权：等待上一次任务自然退出（最多 2s）
-    for (int i = 0; i < 200 && g_imp.running.load(); i++) vTaskDelay(pdMS_TO_TICKS(10));
+    // 单任务所有权：等待上一次任务自然退出
+    for (int i = 0; i < 1000 && g_imp.running.load(); i++) vTaskDelay(pdMS_TO_TICKS(5));
+    if (g_imp.running.load()) {
+        // 旧任务仍未退出（SD 阻塞等异常）：不再创建第二个任务覆盖共享状态
+        return;
+    }
     g_imp.cancel.store(false);
     g_imp.done.store(false);
     g_imp.converted.store(false);
@@ -473,6 +491,22 @@ void TextImport::startImport(const String& path) {
         g_imp.running.store(false);
         g_imp.done.store(true);
     }
+}
+
+void TextImport::cancelImport() {
+    if (!g_imp.running.load()) return;
+    g_imp.cancel.store(true);
+    for (int i = 0; i < 1000 && g_imp.running.load(); i++) vTaskDelay(pdMS_TO_TICKS(5));
+    if (!g_imp.running.load()) g_imp.cancel.store(false);
+}
+
+bool TextImport::isRunning() {
+    return g_imp.running.load();
+}
+
+String TextImport::currentPath() {
+    if (!g_imp.running.load()) return String();
+    return g_imp.path;
 }
 
 TextImport::Status TextImport::getStatus() {

@@ -15,6 +15,7 @@
 - [WiFi 配网与传输](#wifi-配网与传输)
 - [阅读器](#阅读器)
 - [性能与真实测量验证](#性能与真实测量验证)
+- [硬件链路审计与实板验证](#硬件链路审计与实板验证)
 - [音乐播放器](#音乐播放器)
 - [闹钟](#闹钟)
 - [电源管理](#电源管理)
@@ -48,11 +49,11 @@
 | 配置段 | 内容 |
 |--------|------|
 | 板型 | `BOARD_PROFILE_NAME`、`BOARD_CHIP`、`BOARD_CPU_MHZ` |
-| 屏幕 | 驱动型号、`EPD_WIDTH/HEIGHT`、`EPD_BPP`、SPI 主机与 6 根信号线、SPI 时钟、BUSY 有效电平、帧缓冲位置 |
+| 屏幕 | 驱动型号、`EPD_WIDTH/HEIGHT`、`EPD_BPP`、SPI 主机与 6 根信号线、SPI 时钟、`EPD_BUSY_ACTIVE_LEVEL`、`EPD_BUSY_TIMEOUT_MS`、`EPD_BUFFER_IN_PSRAM` |
 | 电源 | `EPD_PWR_PIN` / `AUDIO_PWR_PIN` / `VBAT_PWR_PIN` 及各自有效电平、上电延时 |
 | 按键 | PWR/BOOT 引脚、有效电平、长按/双击/消抖/采样周期、深度睡眠唤醒极性 |
-| SD 卡 | `SDMMC_CLK/CMD/D0..D3`、挂载点、1-bit 模式、频率、所有目录与文件路径、默认字体路径 |
-| 电池 ADC | ADC 单元/通道/衰减/位宽、分压比、过采样次数、电量变化阈值、放电曲线表 |
+| SD 卡 | `SDMMC_CLK/CMD/D0..D3`、挂载点、1-bit 模式、频率、`SD_MAX_OPEN_FILES`、所有目录与文件路径、默认字体路径 |
+| 电池 ADC | `BAT_ADC_PIN`、ADC 单元/通道/衰减/位宽、分压比、过采样次数、电量变化阈值、放电曲线表 |
 | I2C | 端口、SDA/SCL、毛刺滤波、内部上拉 |
 | 音频 | Codec 型号、I2S 五线引脚、功放引脚与增益、MCLK 开关 |
 | 系统 | CPU 高/低/锁屏频率、串口波特率、配网 AP 名称与 IP |
@@ -123,7 +124,7 @@ arduino-cli compile \
   .
 ```
 
-已通过 `unshare -n` 完全断网命名空间验证：Flash `2991124 / 3145728 B (95%)`，DRAM `51272 / 327680 B (15%)`。
+已通过 `unshare -n` 完全断网命名空间验证（当前字体外挂版本）：Flash `1575144 / 3145728 B (50%)`，DRAM `99312 / 327680 B (30%)`。
 
 ---
 
@@ -144,7 +145,7 @@ EPaper_Clock/
 ├── audio_bsp.h / .c          # ES8311 音频 Codec 初始化（板型来自 pins_config.h）
 ├── i2c_bsp.h / .c            # I2C 总线初始化（引脚来自 pins_config.h）
 ├── TTFont.h / .cpp           # SD 卡通用 TrueType 流式字体加载器（sfnt/cmap/hmtx/glyf + LVGL 回调 + 固定缓存）
-├── lv_conf.h                 # LVGL 8.4 配置（1-bit 色深、PSRAM 分配器、仅最小 ASCII 内置字体）
+├── lv_conf.h                 # LVGL 8.4 唯一配置（1-bit 色深、PSRAM 分配器、仅最小 ASCII 内置字体；lib/lvgl/src/lv_conf.h 转发至此）
 ├── user_config.h             # 软件业务参数；UI 布局由屏幕尺寸与字体实测行高派生
 ├── pins_config.h             # 唯一硬件配置：全部引脚、屏幕、SD、I2C/I2S、电源、按键、ADC
 ├── sd_fonts/                 # SD 卡通用字体文件（拷贝到 /fonts/ 下）
@@ -327,11 +328,48 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 | 全程无界往返（第一页 → 最后一页 → 第一页） | 5KB：40 页正向 + 39 页回翻逐页一致；50MB：**270000 页正向 + 269999 页回翻 + 重开后 269999 页回翻**全部逐页一致，正向 avg `0.207ms`、回翻 avg `0.204ms`，与 5KB 同等毫秒级 |
 | 任意真实字体 × 7 档字号 × 排版开关 | Noto Sans SC / DejaVu Sans Mono / Liberation Serif Bold / Noto Naskh Arabic × 14–32px 7 档 × 优化开/关共 **56 组合 / 2733 页**：每组合从书首全本字节 100% 覆盖、最大实测行宽 190/190、回翻回正 0 不一致 |
 | MP3 / WAV 真实解码 | 真实 22050Hz WAV/MP3 解码 PCM 6616B / 10368B、损坏索引拒绝与原子重建、闹钟循环与有界停止、损坏音频零帧拒绝，全部通过 |
-| ESP32-S3 目标机（240MHz 周期折算） | 903 页 + 7 编码 `failures=0`；检测 avg `0.549ms`；20KB 流式导入 avg `3.913ms`；单页实测 avg `0.015ms`（max `0.064ms`） |
-| 固件体积 | Flash `1588300B (50%)` / 3MB，DRAM `99304B (30%)` / 320KB（字体迁出后由 95% 降至 50%） |
+| ESP32-S3 目标机（240MHz 周期折算） | 903 页 + 7 编码 `failures=0`；检测 avg `0.452ms`；导入 avg `3.771ms`；单页实测 avg `0.014ms`（max `0.079ms`）；硬件配置一致性 23 引脚全通过；导入取消后原文件不变、无临时残留；主循环栈高水位 `1964B` |
+| 固件体积 | Flash `1575144B (50%)` / 3MB，DRAM `99312B (30%)` / 320KB（字体迁出后由 95% 降至 50%） |
 | 离线编译 | `unshare -n` 断网编译成功，无需下载任何库 |
 
 > **边界说明**：QEMU 精确模拟 Xtensa 指令与 FreeRTOS 调度，但不模拟物理 OPI PSRAM、SDMMC 卡与 240MHz PLL/Flash 等待态；物理量产的 PSRAM/SDMMC 吞吐仍需在真实 ESP32-S3 硬件上最终确认。
+
+---
+
+## 硬件链路审计与实板验证
+
+针对「所有功能实际在硬件上正常运行」的目标，对 GPIO、屏幕、SD 卡、字体、排版、章节索引、音频、电源、按键、电池 ADC、锁屏/关机/唤醒、上传与任务生命周期做了全链路审计与修复。所有硬件定位参数仍然**只来自 [`pins_config.h`](./pins_config.h)**，不引入第二套引脚定义。
+
+### 关键修复
+
+| 链路 | 问题 | 修复 |
+|------|------|------|
+| 配置一致性 | 硬件参数散落、`src/codec_board/codec_init.c` 与 `board_cfg.h` 独立定义；存在引脚越界/冲突风险 | 23 个 GPIO 与屏幕/SD/I2C/I2S/ADC 参数集中到 `pins_config.h`；`EPaper_Clock.ino` 加编译期 `static_assert`，QEMU 目标机测试逐项比对 `board_cfg_data` |
+| EPD 显示 | `EPD_SetWindows()` 参数维度与面板扫描方向错位；BUSY 有效电平与超时未真正驱动等待；帧缓冲从 PSRAM 分配可能被 SPI DMA 拒绝 | `EPD_SetWindows(0, Height - 1, Width - 1, 0)`；`EPD_BUSY_ACTIVE_LEVEL` / `EPD_BUSY_TIMEOUT_MS` 接入 `read_busy()`；帧缓冲固定内部 DMA 内存 `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`，LVGL 绘制缓冲按 `EPD_BUFFER_IN_PSRAM` 分配；1bpp flush 按屏宽裁剪末字节 |
+| 电源与 ADC | 低有效电源轨在 `gpio_config` 后默认低电平，构造期提前上电；ADC 校准失败 `ESP_ERROR_CHECK` 直接 abort；电量正好落在放电表下界时返回 0% | 构造时显式 `POWER_EPD_OFF()` / `POWER_Audio_OFF()` / `VBAT_POWER_ON()`；ADC 初始化与校准失败改为线性估算退化；百分比比较改为 `>=` |
+| SD 生命周期 | 默认 `maxOpenFiles=5` 不足（书籍、章节索引、页索引、字体、上传、音乐、配置可同时打开）；锁屏/关机卸载 FATFS 前未取消后台任务与文件句柄 | `SD_MAX_OPEN_FILES 16`；新增 `enterLockScreen()` / `resumeFromLockScreen()` / `performShutdown()` 按序停止音乐、取消 `TextImport`、关闭 Reader、卸载 `TTFont`、最后 `SD_MMC.end()`；打开书籍前等待同文件后台转码完成 |
+| 任务与栈 | `TextImport::detect()` 64KB 采样缓冲与读写缓冲占用主循环栈；`ChapterManager` 取消等待过短且采样循环无取消点 | 主循环栈 `SET_LOOP_TASK_STACK_SIZE(16 * 1024)`；大缓冲改 PSRAM 优先 + 堆回退；新增 `TextImport::cancelImport()` / `isRunning()` / `currentPath()`，后台索引取消等待 5s 并在采样与 8KB 分片循环插入取消点 |
+| 音频 / I2C | `audio_bsp_init()` 的 `ESP_ERROR_CHECK` + `assert(playback != NULL)` 与 `i2c_master_Init()` abort 会导致非核心外设异常整机崩溃 | 改为 `bool` 返回与错误日志；`MusicPlayer::init()` 透传真实结果，失败自动关闭音频电源并禁用音乐，不影响阅读 |
+| 上传原子性 | 上传中断或长度不符会破坏原屏保/闹钟文件，异常路径残留半写文件 | 屏保 `.raw` 校验长度后原子替换，闹钟音频写 `.tmp` 后替换；异常/超限/ABORTED 清理半写文件与路径状态 |
+| LVGL 配置 | 根目录 `lv_conf.h` 与 `lib/lvgl/src/lv_conf.h` 两份配置不一致，实际编译未使用根目录修改；`lvgl_custom_realloc()` 扩容失败时按新 size 拷贝旧指针越界读 | `lib/lvgl/src/lv_conf.h` 转发至根目录唯一配置；`realloc` 按 `heap_caps_get_allocated_size()` 取旧大小按 `min(old, new)` 拷贝，释放改用 `heap_caps_free` |
+
+### 验证方式与结果
+
+当前沙箱**无物理串口与板卡**（`/dev/ttyUSB*`、`/dev/ttyACM*` 均不存在），因此采用三层可复现验证代替实板上电：
+
+1. **离线固件编译**：`arduino-cli` 交叉编译通过，Flash `1575144B (50%)`，DRAM `99312B (30%)`。
+2. **宿主回归**：8 套 ASan + UBSan 全通过（分页全本、多编码导入、极小分片、7 档字号排版、字体引导、50MB 压力与往返、MP3/WAV 解码、任意真实字体 × 7 档字号）。
+3. **QEMU ESP32-S3 目标机**：真实 Xtensa LX7 + FreeRTOS + LVGL 8.4 + 真实字库，`HWCFG board_cfg=PASS pins=23`、`CANCEL running=1 wait=6ms temp_clean=PASS`、`STACK hwm=1964`、`S3TEST RESULT=PASS`，7 种编码逐页实测 `maxW=190/190 recon=PASS`。
+
+### 需在真实硬件上最终确认的项目
+
+| 项目 | 确认内容 |
+|------|----------|
+| 屏幕 | 物理显示方向、BUSY 时序与 5s 超时、全刷/局刷残影与 `EPD_BUSY_ACTIVE_LEVEL` |
+| SD 卡 | 20MHz / 1-bit 模式在真实卡上的稳定性、16 个并发文件句柄上限 |
+| 音频 | ES8311 实际 I2C 地址、NS4168 使能时序、I2S 引脚与音量 |
+| 电池 | ADC GPIO4 分压比 `BAT_VOLTAGE_DIVIDER=2.0f` 与放电曲线实测校准 |
+| 按键与唤醒 | PWR/BOOT 长按、双击、深度睡眠唤醒，以及锁屏唤醒后 EPD 重新初始化 |
 
 ---
 
@@ -365,8 +403,9 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 | 锁屏 | 80MHz | OFF | OFF | 空闲超时自动进入 |
 | 关机 | — | OFF | OFF | Deep Sleep，PWR 唤醒 |
 
-- 电池电量：ADC 采样 + 16 样本滑动窗口滤波 + 电压分段线性映射
+- 电池电量：ADC 采样 + 16 样本滑动窗口滤波 + 电压分段线性映射；ADC 初始化/校准失败时退化为线性估算，不 abort
 - 电压范围校验：超出 2.5V–5.0V 视为读数异常，保持上次有效显示
+- 锁屏/关机资源释放：先停音乐、取消后台编码转换与章节索引、关闭 Reader 与字体文件句柄，再卸载 SD 卡；锁屏进入后不再刷新旧 LVGL 界面，避免覆盖屏保或对断电的 EPD 写 SPI
 
 ---
 

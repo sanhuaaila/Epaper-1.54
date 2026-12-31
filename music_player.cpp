@@ -17,7 +17,10 @@ MusicPlayer::~MusicPlayer() {
 
 bool MusicPlayer::init() {
     Serial.println("[MUSIC] init: calling audio_bsp_init");
-    audio_bsp_init();
+    if (!audio_bsp_init()) {
+        Serial.println("[MUSIC] init: audio_bsp_init failed");
+        return false;
+    }
     Serial.printf("[MUSIC] init: setting volume to %d\n", (int)volume.load());
     audio_set_volume(volume.load());
     Serial.println("[MUSIC] init: done");

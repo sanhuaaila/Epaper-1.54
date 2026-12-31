@@ -64,9 +64,12 @@ epaper_driver_display::epaper_driver_display(int width, int height,custom_lcd_sp
 	spi_port_init();
 	spi_gpio_init();
 
-    buffer = (uint8_t *)heap_caps_malloc(lcd_spi_data.buffer_len, MALLOC_CAP_SPIRAM);
+    // SPI 主机 DMA 要求发送缓冲位于内部 DMA 内存（PSRAM 指针会被拒绝），
+    // 帧缓冲仅 5KB，固定分配到内部 DMA 内存。
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    buffer = (uint8_t *)heap_caps_malloc(lcd_spi_data.buffer_len, caps);
     if (!buffer) {
-        ESP_LOGE(TAG, "FATAL: Cannot allocate display buffer from PSRAM (%u bytes)", lcd_spi_data.buffer_len);
+        ESP_LOGE(TAG, "FATAL: Cannot allocate display buffer (%u bytes)", lcd_spi_data.buffer_len);
         esp_restart();
     }
 }
@@ -123,12 +126,13 @@ void epaper_driver_display::spi_port_init() {
 
 void epaper_driver_display::read_busy() {
     int busy = lcd_spi_data.busy;
-    // 正常全屏刷新约 1.5s，BUSY 持续高电平 5s 视为硬件故障，重启恢复
-    const int timeoutMs = 5000;
+    const int activeLevel = EPD_BUSY_ACTIVE_LEVEL ? 1 : 0;
+    // 正常全屏刷新约 1.5s，BUSY 持续处于有效电平超过配置时限视为硬件故障
+    const int timeoutMs = EPD_BUSY_TIMEOUT_MS;
     int elapsed = 0;
-    while (gpio_get_level((gpio_num_t)busy) == 1) {
+    while (gpio_get_level((gpio_num_t)busy) == activeLevel) {
         if (elapsed >= timeoutMs) {
-            ESP_LOGE(TAG, "read_busy timeout: EPD BUSY stuck HIGH for %dms, restarting", elapsed);
+            ESP_LOGE(TAG, "read_busy timeout: EPD BUSY stuck for %dms, restarting", elapsed);
             esp_restart();
         }
         vTaskDelay(pdMS_TO_TICKS(5));
@@ -246,7 +250,8 @@ void epaper_driver_display::EPD_Init() {
     EPD_SendCommand(0x11);
     EPD_SendData(0x01);
 
-	EPD_SetWindows(0, Width-1, Height-1, 0);
+	// 该面板扫描方向为 Y 从 Height-1 到 0（窗口寄存器：Xstart, Ystart, Xend, Yend）
+	EPD_SetWindows(0, Height - 1, Width - 1, 0);
 
     EPD_SendCommand(0x3C);
     EPD_SendData(0x01);

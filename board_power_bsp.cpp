@@ -40,6 +40,10 @@ board_power_bsp_t::board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_powe
     gpio_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     ESP_ERROR_CHECK(gpio_config(&gpio_conf));
 
+    // gpio_config 默认输出电平为 0：对低有效电源轨会直接上电，必须显式初始化到关闭态。
+    // EPD 由 lvgl_port_init 按启动顺序单独开启，AUDIO 保持关闭直到首次进入音频功能。
+    POWER_EPD_OFF();
+    POWER_Audio_OFF();
     VBAT_POWER_ON();
     initADC();
 }
@@ -84,29 +88,44 @@ void board_power_bsp_t::initADC() {
         .atten = BAT_ADC_ATTEN,
         .bitwidth = BAT_ADC_BITWIDTH,
     };
-    ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&cali_config, &adc_cali_handle));
+    if (adc_cali_create_scheme_curve_fitting(&cali_config, &adc_cali_handle) != ESP_OK) {
+        adc_cali_handle = nullptr;   // 无校准数据时回退到比例换算
+        log_w("ADC calibration unavailable, using linear estimate");
+    }
 
     adc_oneshot_unit_init_cfg_t init_config = {
         .unit_id = BAT_ADC_UNIT,
     };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
+    if (adc_oneshot_new_unit(&init_config, &adc_handle) != ESP_OK) {
+        adc_handle = nullptr;
+        log_e("ADC unit init failed");
+    }
+    if (!adc_handle) {
+        if (adc_cali_handle) {
+            adc_cali_delete_scheme_curve_fitting(adc_cali_handle);
+            adc_cali_handle = nullptr;
+        }
+        return;
+    }
 
     adc_oneshot_chan_cfg_t chan_config = {
         .atten = BAT_ADC_ATTEN,
         .bitwidth = BAT_ADC_BITWIDTH,
     };
-    esp_err_t ret = adc_oneshot_config_channel(adc_handle, BAT_ADC_CHANNEL, &chan_config);
-    if (ret != ESP_OK) {
+    if (adc_oneshot_config_channel(adc_handle, BAT_ADC_CHANNEL, &chan_config) != ESP_OK) {
         adc_oneshot_del_unit(adc_handle);
         adc_handle = nullptr;
-        adc_cali_delete_scheme_curve_fitting(adc_cali_handle);
-        adc_cali_handle = nullptr;
-        ESP_ERROR_CHECK(ret);
+        if (adc_cali_handle) {
+            adc_cali_delete_scheme_curve_fitting(adc_cali_handle);
+            adc_cali_handle = nullptr;
+        }
+        log_e("ADC channel config failed");
     }
 }
 
 // 硬件过采样：BAT_ADC_SAMPLES 次 ADC 采样取平均，抑制单次读数噪声
 bool board_power_bsp_t::readAverageVoltage(float &outVoltage) {
+    if (!adc_handle) return false;
     int64_t sum_raw = 0;
     int valid_samples = 0;
 
@@ -120,8 +139,14 @@ bool board_power_bsp_t::readAverageVoltage(float &outVoltage) {
     }
     if (valid_samples == 0) return false;
 
+    int avg_raw = (int)(sum_raw / valid_samples);
     int voltage_mv = 0;
-    ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc_cali_handle, (int)(sum_raw / valid_samples), &voltage_mv));
+    if (adc_cali_handle) {
+        if (adc_cali_raw_to_voltage(adc_cali_handle, avg_raw, &voltage_mv) != ESP_OK) return false;
+    } else {
+        // 12dB 衰减满量程约 3100mV
+        voltage_mv = (int)((int64_t)avg_raw * 3100 / 4095);
+    }
     outVoltage = (voltage_mv / 1000.0f) * BAT_VOLTAGE_DIVIDER;
     return true;
 }
@@ -147,7 +172,7 @@ uint8_t board_power_bsp_t::voltageToPercent(float voltage) {
 
     const int tableSize = sizeof(table) / sizeof(table[0]);
     for (int i = 0; i < tableSize - 1; i++) {
-        if (voltage <= table[i].volt && voltage > table[i + 1].volt) {
+        if (voltage <= table[i].volt && voltage >= table[i + 1].volt) {
             float range = table[i].volt - table[i + 1].volt;
             float offset = voltage - table[i + 1].volt;
             uint8_t pctRange = table[i].pct - table[i + 1].pct;

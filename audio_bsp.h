@@ -10,7 +10,8 @@ extern "C" {
 #endif
 
 // 初始化音频硬件（I2S + Codec）
-void audio_bsp_init(void);
+// 返回 true=Codec/I2S 初始化成功, false=失败（不应 abort，调用方退化为无音频）
+bool audio_bsp_init(void);
 
 // 设置输出音量 (0-100)
 void audio_set_volume(uint8_t vol);

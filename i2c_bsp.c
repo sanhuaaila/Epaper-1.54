@@ -18,6 +18,12 @@ void i2c_master_Init(void)
     i2c_bus_config.glitch_ignore_cnt = I2C_GLITCH_IGNORE_CNT;
     i2c_bus_config.flags.enable_internal_pullup = (I2C_INTERNAL_PULLUP != 0);
 
-    ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_config, &user_i2c_handle));
+    // I2C 仅被音频 Codec 使用：初始化失败时记录错误并继续启动，音频退化为不可用
+    esp_err_t err = i2c_new_master_bus(&i2c_bus_config, &user_i2c_handle);
+    if (err != ESP_OK) {
+        user_i2c_handle = NULL;
+        printf("[I2C] init failed: %d\n", (int)err);
+        return;
+    }
     printf("[I2C] init: OK handle=%p\n", user_i2c_handle);
 }

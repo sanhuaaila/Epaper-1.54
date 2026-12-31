@@ -427,6 +427,7 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
         if (!src.seek(0)) break;
         LineScanner ls(src, limit, buf);
         while (ls.next()) {
+            if (g_builder.cancel.load()) return res;
             if (ls.overflow) continue;
             bool toc = isTocLine((const uint8_t*)ls.line, ls.len);
             tocStreak = toc ? (tocStreak + 1) : 0;
@@ -451,7 +452,7 @@ SampleResult samplePattern(File& src, uint32_t fileSize, uint8_t* buf) {
                 if (!seen && uniqueCnt[gi] < 32) uniqueNums[gi][uniqueCnt[gi]++] = m.number;
             }
         }
-        if (ls.readFailed) break;
+        if (ls.readFailed || g_builder.cancel.load()) break;
 
         // 评分：count × 组权重 × 唯一率；只锁定得分最高的单一标题格式
         static const float WEIGHT[5] = { 0.0f, 1.5f, 2.0f, 1.2f, 2.0f };
@@ -492,6 +493,7 @@ void indexBuilderTask(void*) {
     CHLOG("build START '%s' size=%lu fp=%08X", bookPath.c_str(), fileSize, fingerprint);
 
     uint8_t* buf = (uint8_t*)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = (uint8_t*)heap_caps_malloc(8192, MALLOC_CAP_8BIT);
     if (!buf) { g_builder.running = false; vTaskDelete(NULL); return; }
 
     File src = SD_MMC.open(bookPath.c_str(), FILE_READ);
@@ -664,6 +666,7 @@ String ChapterManager::indexFilePath(const String& bookPath) {
 
 uint32_t ChapterManager::computeFingerprint(File& f, uint32_t size) {
     uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_8BIT);
     uint32_t c1 = 0, c2 = 0;
     if (buf) {
         if (f.seek(0)) {
@@ -715,10 +718,10 @@ bool ChapterManager::tryLoadIndex() {
 void ChapterManager::cancelBackgroundIndex() {
     if (!g_builder.running.load()) return;
     g_builder.cancel.store(true);
-    uint32_t waited = 0;
-    while (g_builder.running.load() && waited < 500) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        waited += 10;
+    // 后台任务在每 8KB / 采样循环内检查 cancel，正常数十毫秒内退出；
+    // 这里留足 5s 给 SD 阻塞抖动，避免卸载 FATFS 时任务仍在读写
+    for (int waited = 0; g_builder.running.load() && waited < 5000; waited += 5) {
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
 
