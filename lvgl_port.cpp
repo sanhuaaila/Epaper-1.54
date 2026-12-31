@@ -84,9 +84,6 @@ void lvgl_port_init(void) {
                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
 #endif
                                           );
-#if EPD_BUFFER_IN_PSRAM
-    if (!buf1) buf1 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-#endif
     if (!buf1) {
         Serial.println("[FATAL] Cannot allocate LVGL display buffer, restarting");
         delay(2000);

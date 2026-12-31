@@ -1698,7 +1698,8 @@ bool mountSDCard() {
     if (!SD_MMC.setPins(SDMMC_CLK, SDMMC_CMD, SDMMC_D0)) {
         return false;
     }
-    // 引脚、1-bit 模式、挂载点、频率与最大打开文件数全部来自 pins_config.h
+    // 引脚、1-bit 模式、挂载点、40MHz High Speed 与最大打开文件数全部来自 pins_config.h，
+    // 与微雪官方 sdcard_bsp.cpp 一致；不格式化、不做降频兜底
     return SD_MMC.begin(SD_MOUNT_POINT, SD_MODE_1BIT, false,
                         SD_FREQ_MHZ * 1000, SD_MAX_OPEN_FILES);
 }

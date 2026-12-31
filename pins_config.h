@@ -94,7 +94,7 @@
 #define SDMMC_D3                -1              // 未接线
 #define SD_MOUNT_POINT          "/sdcard"
 #define SD_MODE_1BIT            true            // 仅接 D0/CLK/CMD 三线
-#define SD_FREQ_MHZ             20              // 初始化与运行频率
+#define SD_FREQ_MHZ             40              // 与微雪官方 SDMMC_FREQ_HIGHSPEED 一致（1-bit 高速）
 #define SD_MAX_OPEN_FILES       16              // 同时打开文件句柄上限（字体/书籍/页索引/章节索引/音乐/配置）
 
 // SD 卡目录与文件路径（存储布局，换卡/改目录时只需修改本段）

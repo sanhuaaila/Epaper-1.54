@@ -14,8 +14,9 @@
 extern void updateBatteryDisplay();
 extern void scanBookshelf();
 extern void displayCurrentPage();
+static void handleAlarmUpload();
 
-#define UPLOAD_BUF_SIZE 8192
+#define UPLOAD_BUF_SIZE (32 * 1024)
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufPos = 0;
 static bool uploadWriteFailed = false;  // 跟踪 SD 写入是否失败
@@ -23,23 +24,21 @@ static String lastUploadBookPath;       // 本次上传的书籍原文件路径�
 static String lastUploadPath;           // 本次上传实际写入的 SD 路径（失败/中断时清理半成品）
 
 static void uploadResetBuf() {
-    free(uploadBuf);
+    if (uploadBuf) heap_caps_free(uploadBuf);
     uploadBuf = nullptr;
     uploadBufPos = 0;
 }
 
 static bool uploadBeginBuf() {
     uploadResetBuf();
-    uploadBuf = (uint8_t*)malloc(UPLOAD_BUF_SIZE);
+    // 32KB 缓冲固定分配在 PSRAM，与官方 OPI PSRAM 配置一致
+    uploadBuf = (uint8_t*)heap_caps_malloc(UPLOAD_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return uploadBuf != nullptr;
 }
 
-// 分块缓冲写入 SD，满 32KB 时刷盘
-static void uploadWriteChunk(HTTPUpload& upload) {
-    if (!uploadFile || !uploadBuf || uploadWriteFailed) return;
-    if (!upload.buf) return;
-    const uint8_t* src = upload.buf;
-    size_t remaining = upload.currentSize;
+// 分块缓冲写入 SD，满 32KB 时刷盘；multipart 与 RAW 上传共用
+static void uploadWriteChunk(const uint8_t* src, size_t remaining) {
+    if (!uploadFile || !uploadBuf || uploadWriteFailed || !src) return;
     while (remaining > 0) {
         size_t space = UPLOAD_BUF_SIZE - uploadBufPos;
         if (space == 0) {
@@ -2043,42 +2042,7 @@ void ensureWebRoutes() {
     // 闹钟音频上传（传输模式专用，独立于音乐，固定保存为 /alarm.mp3）
     server.on("/upload-alarm", HTTP_POST, []() {
         server.send(uploadWriteFailed ? 500 : 200, "text/plain", uploadWriteFailed ? "SD write failed" : "OK");
-    }, []() {
-        HTTPUpload& upload = server.upload();
-        if (upload.status == UPLOAD_FILE_START) {
-            if (currentState != STATE_TRANSFER) { uploadWriteFailed = true; return; }
-            uploadWriteFailed = false;
-            uploadAbort();
-            lastUploadPath = "";
-            if (!uploadBeginBuf()) return;
-            // 先写临时文件，完成后替换，避免上传中断破坏已有闹钟音频
-            lastUploadPath = String(ALARM_SOUND_PATH) + ".tmp";
-            if (SD_MMC.exists(lastUploadPath)) SD_MMC.remove(lastUploadPath);
-            uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
-            if (!uploadFile) { uploadResetBuf(); return; }
-            Serial.println("[ALARM] Uploading alarm.mp3...");
-        } else if (upload.status == UPLOAD_FILE_WRITE) {
-            uploadWriteChunk(upload);
-        } else if (upload.status == UPLOAD_FILE_END) {
-            String tmpPath = lastUploadPath;
-            lastUploadPath = "";
-            bool ok = uploadFinish() && !uploadWriteFailed;
-            if (ok) {
-                if (SD_MMC.exists(ALARM_SOUND_PATH)) SD_MMC.remove(ALARM_SOUND_PATH);
-                ok = SD_MMC.rename(tmpPath.c_str(), ALARM_SOUND_PATH);
-            }
-            if (ok) {
-                Serial.println("[ALARM] alarm.mp3 uploaded");
-            } else {
-                uploadWriteFailed = true;
-                if (!tmpPath.isEmpty()) SD_MMC.remove(tmpPath.c_str());
-            }
-        } else if (upload.status == UPLOAD_FILE_ABORTED) {
-            uploadAbort();
-            if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
-            lastUploadPath = "";
-        }
-    });
+    }, handleAlarmUpload);
 
     // 文件列表（传输模式专用）
     server.on("/list-files", HTTP_GET, []() {
@@ -2282,160 +2246,244 @@ static size_t uploadBytesReceived = 0;
 static size_t uploadMaxBytes = 0;
 
 void handleUploadReply() {
-    HTTPUpload& upload = server.upload();
-    if (upload.status == UPLOAD_FILE_ABORTED) {
+    // RAW 请求没有 HTTPUpload 对象，不能用 upload().status 判定中断
+    if (!server.hasRaw() && server.upload().status == UPLOAD_FILE_ABORTED) {
         server.send(500, "text/plain", "Upload Aborted");
     } else if (uploadWriteFailed) {
         server.send(500, "text/plain", uploadErrorText);
-    } else if (upload.totalSize > 0) {
+    } else if (uploadBytesReceived > 0) {
         server.send(200, "text/plain", "OK");
     } else {
         server.send(500, "text/plain", "Upload Failed");
     }
 }
 
-void handleFileUpload() {
-    HTTPUpload& upload = server.upload();
-    const bool fontSetup = (currentState == STATE_FONT_SETUP);
+enum UploadStage { US_NONE, US_START, US_WRITE, US_END, US_ABORT };
 
-    if (upload.status == UPLOAD_FILE_START) {
-        // 配网模式 AP 为开放热点，禁止上传；仅传输与首次字体引导允许
-        if (currentState != STATE_TRANSFER && !fontSetup) {
-            uploadWriteFailed = true;
-            uploadErrorText = "Not in transfer mode";
-            return;
-        }
+// 归一化 multipart 与 RAW 两种上传通道的阶段与数据块
+static UploadStage uploadStage(const uint8_t*& data, size_t& len, String& filename) {
+    if (server.hasRaw()) {
+        HTTPRaw& raw = server.raw();
+        filename = server.arg("name");
+        if (raw.status == RAW_START) return US_START;
+        if (raw.status == RAW_WRITE) { data = raw.buf; len = raw.currentSize; return US_WRITE; }
+        if (raw.status == RAW_END) return US_END;
+        if (raw.status == RAW_ABORTED) return US_ABORT;
+        return US_NONE;
+    }
+    HTTPUpload& upload = server.upload();
+    filename = upload.filename;
+    if (upload.status == UPLOAD_FILE_START) return US_START;
+    if (upload.status == UPLOAD_FILE_WRITE) { data = upload.buf; len = upload.currentSize; return US_WRITE; }
+    if (upload.status == UPLOAD_FILE_END) return US_END;
+    if (upload.status == UPLOAD_FILE_ABORTED) return US_ABORT;
+    return US_NONE;
+}
+
+static void handleAlarmUpload() {
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    String filename;
+    const UploadStage stage = uploadStage(data, len, filename);
+    if (stage == US_START) {
+        server.client().setNoDelay(true);
+        if (currentState != STATE_TRANSFER) { uploadWriteFailed = true; return; }
         uploadWriteFailed = false;
-        uploadErrorText = "SD write failed";
         uploadAbort();
         lastUploadPath = "";
         if (!uploadBeginBuf()) { uploadWriteFailed = true; return; }
-
-        String filename = sanitizeFilename(upload.filename);
-        String lowerName = filename;
-        lowerName.toLowerCase();
-        lastUploadBookPath = "";
-        lastUploadFontPath = "";
-        uploadBytesReceived = 0;
-
-        const bool isFont = lowerName.endsWith(".ttf") || lowerName.endsWith(".otf") ||
-                            lowerName.endsWith(".ttc");
-        uploadMaxBytes = isFont ? (24U * 1024U * 1024U) : (32U * 1024U * 1024U);
-        if (filename.isEmpty()) {
-            uploadWriteFailed = true;
-            uploadErrorText = "Empty filename";
-            uploadResetBuf();
-            return;
+        // 先写临时文件，完成后替换，避免上传中断破坏已有闹钟音频
+        lastUploadPath = String(ALARM_SOUND_PATH) + ".tmp";
+        if (SD_MMC.exists(lastUploadPath)) SD_MMC.remove(lastUploadPath);
+        uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
+        if (!uploadFile) { uploadResetBuf(); uploadWriteFailed = true; return; }
+        Serial.println("[ALARM] Uploading alarm.mp3...");
+    } else if (stage == US_WRITE) {
+        uploadWriteChunk(data, len);
+    } else if (stage == US_END) {
+        String tmpPath = lastUploadPath;
+        lastUploadPath = "";
+        bool ok = uploadFinish() && !uploadWriteFailed;
+        if (ok) {
+            if (SD_MMC.exists(ALARM_SOUND_PATH)) SD_MMC.remove(ALARM_SOUND_PATH);
+            ok = SD_MMC.rename(tmpPath.c_str(), ALARM_SOUND_PATH);
         }
-        if (fontSetup && !isFont) {
-            uploadWriteFailed = true;
-            uploadErrorText = "Please upload a TrueType font (.ttf)";
-            uploadResetBuf();
-            return;
-        }
-        if (lowerName.endsWith(".txt")) {
-            if (!SD_MMC.exists(SD_DIR_BOOK)) SD_MMC.mkdir(SD_DIR_BOOK);
-            lastUploadBookPath = uniqueFilePath(SD_DIR_BOOK, filename, ".txt");
-            lastUploadPath = lastUploadBookPath;
-            uploadFile = SD_MMC.open(lastUploadBookPath, FILE_WRITE);
-        } else if (lowerName.endsWith(".raw")) {
-            // 先写入临时文件，校验长度后再原子替换，避免损坏已有屏保
-            lastUploadPath = String(SD_FILE_SCREENSAVER) + ".tmp";
-            if (SD_MMC.exists(lastUploadPath)) SD_MMC.remove(lastUploadPath);
-            uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
-        } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
-            if (!SD_MMC.exists(SD_DIR_MUSIC)) SD_MMC.mkdir(SD_DIR_MUSIC);
-            lastUploadPath = uniqueFilePath(SD_DIR_MUSIC, filename, "");
-            uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
-        } else if (isFont) {
-            // 通用字体文件：保留原文件名，同名覆盖；大小硬上限 24MB
-            if (upload.totalSize > uploadMaxBytes) {
-                uploadWriteFailed = true;
-                uploadErrorText = "Font file too large (max 24MB)";
-                uploadResetBuf();
-                return;
-            }
-            if (!SD_MMC.exists(SD_DIR_FONTS)) SD_MMC.mkdir(SD_DIR_FONTS);
-            lastUploadFontPath = String(SD_DIR_FONTS) + "/" + filename;
-            lastUploadPath = lastUploadFontPath;
-            if (SD_MMC.exists(lastUploadFontPath)) SD_MMC.remove(lastUploadFontPath);
-            uploadFile = SD_MMC.open(lastUploadFontPath, FILE_WRITE);
+        if (ok) {
+            Serial.println("[ALARM] alarm.mp3 uploaded");
         } else {
             uploadWriteFailed = true;
-            uploadErrorText = "Unsupported file type";
-            uploadResetBuf();
-            return;
+            if (!tmpPath.isEmpty()) SD_MMC.remove(tmpPath.c_str());
         }
-        if (!uploadFile) { uploadResetBuf(); uploadWriteFailed = true; uploadErrorText = "SD open failed"; }
-    } else if (upload.status == UPLOAD_FILE_WRITE) {
-        uploadBytesReceived += upload.currentSize;
-        if (uploadBytesReceived > uploadMaxBytes) {
-            uploadWriteFailed = true;
-            uploadErrorText = "File too large";
-            uploadAbort();
-            if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
-            lastUploadPath = ""; lastUploadFontPath = ""; lastUploadBookPath = "";
-            return;
-        }
-        uploadWriteChunk(upload);
-    } else if (upload.status == UPLOAD_FILE_END) {
-        if (!uploadFinish()) {
-            if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
-            lastUploadPath = ""; lastUploadFontPath = ""; lastUploadBookPath = "";
-        } else if (!lastUploadFontPath.isEmpty()) {
-            String path = lastUploadFontPath;
-            lastUploadFontPath = "";
-            lastUploadPath = "";
-            if (!applyFontFile(path)) {
-                uploadWriteFailed = true;
-                uploadErrorText = "Unsupported font: TrueType outlines (.ttf) required";
-                SD_MMC.remove(path);
-                TTFont::scanFonts(availableFonts);
-            } else {
-                TTFont::scanFonts(availableFonts);
-                if (fontSetup) {
-                    // 首次字体引导完成：立即切换为正式传输模式
-                    currentState = STATE_TRANSFER;
-                    Serial.println("[FONT] First-time font setup complete");
-                }
-                // 设备端屏幕自动刷新，显示已加载字体
-                createTransferPage();
-                lv_scr_load(transferPage);
-                lv_refr_now(NULL);
-                lvgl_port_force_full_refresh();
-            }
-        } else {
-            String endLower = String(upload.filename);
-            endLower.toLowerCase();
-            if (endLower.endsWith(".txt")) {
-                String uploadedPath = lastUploadBookPath;
-                lastUploadBookPath = "";
-                lastUploadPath = "";
-                scanBookshelf();
-                if (!uploadedPath.isEmpty()) TextImport::startImport(uploadedPath);
-            } else if (endLower.endsWith(".raw")) {
-                // 屏保必须正好是一帧完整位图，校验通过后原子替换
-                const size_t expected = (size_t)(((EPD_WIDTH * EPD_BPP + 7) / 8) * EPD_HEIGHT);
-                String tmpPath = lastUploadPath;
-                lastUploadPath = "";
-                if (uploadBytesReceived == expected) {
-                    if (SD_MMC.exists(SD_FILE_SCREENSAVER)) SD_MMC.remove(SD_FILE_SCREENSAVER);
-                    hasScreenSaver = SD_MMC.rename(tmpPath.c_str(), SD_FILE_SCREENSAVER);
-                } else {
-                    hasScreenSaver = false;
-                }
-                if (!hasScreenSaver && !tmpPath.isEmpty()) SD_MMC.remove(tmpPath.c_str());
-            } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
-                lastUploadPath = "";
-                musicPlayer.scanFolder(SD_DIR_MUSIC);
-            } else {
-                lastUploadPath = "";
-            }
-        }
-    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    } else if (stage == US_ABORT) {
+        uploadAbort();
+        if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
+        lastUploadPath = "";
+    }
+}
+
+static bool uploadStart(const String& rawFilename) {
+    const bool fontSetup = (currentState == STATE_FONT_SETUP);
+    // 配网模式 AP 为开放热点，禁止上传；仅传输与首次字体引导允许
+    if (currentState != STATE_TRANSFER && !fontSetup) {
+        uploadWriteFailed = true;
+        uploadErrorText = "Not in transfer mode";
+        return false;
+    }
+    uploadWriteFailed = false;
+    uploadErrorText = "SD write failed";
+    uploadAbort();
+    lastUploadPath = "";
+    if (!uploadBeginBuf()) { uploadWriteFailed = true; return false; }
+
+    String filename = sanitizeFilename(rawFilename);
+    String lowerName = filename;
+    lowerName.toLowerCase();
+    lastUploadBookPath = "";
+    lastUploadFontPath = "";
+    uploadBytesReceived = 0;
+
+    const bool isFont = lowerName.endsWith(".ttf") || lowerName.endsWith(".otf") ||
+                        lowerName.endsWith(".ttc");
+    uploadMaxBytes = isFont ? (24U * 1024U * 1024U) : (32U * 1024U * 1024U);
+    if (filename.isEmpty()) {
+        uploadWriteFailed = true;
+        uploadErrorText = "Empty filename";
+        uploadResetBuf();
+        return false;
+    }
+    if (fontSetup && !isFont) {
+        uploadWriteFailed = true;
+        uploadErrorText = "Please upload a TrueType font (.ttf)";
+        uploadResetBuf();
+        return false;
+    }
+    if (lowerName.endsWith(".txt")) {
+        if (!SD_MMC.exists(SD_DIR_BOOK)) SD_MMC.mkdir(SD_DIR_BOOK);
+        lastUploadBookPath = uniqueFilePath(SD_DIR_BOOK, filename, ".txt");
+        lastUploadPath = lastUploadBookPath;
+        uploadFile = SD_MMC.open(lastUploadBookPath, FILE_WRITE);
+    } else if (lowerName.endsWith(".raw")) {
+        // 先写入临时文件，校验长度后再原子替换，避免损坏已有屏保
+        lastUploadPath = String(SD_FILE_SCREENSAVER) + ".tmp";
+        if (SD_MMC.exists(lastUploadPath)) SD_MMC.remove(lastUploadPath);
+        uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
+    } else if (lowerName.endsWith(".wav") || lowerName.endsWith(".mp3")) {
+        if (!SD_MMC.exists(SD_DIR_MUSIC)) SD_MMC.mkdir(SD_DIR_MUSIC);
+        lastUploadPath = uniqueFilePath(SD_DIR_MUSIC, filename, "");
+        uploadFile = SD_MMC.open(lastUploadPath, FILE_WRITE);
+    } else if (isFont) {
+        // 通用字体文件：保留原文件名，同名覆盖；大小硬上限 24MB
+        if (!SD_MMC.exists(SD_DIR_FONTS)) SD_MMC.mkdir(SD_DIR_FONTS);
+        lastUploadFontPath = String(SD_DIR_FONTS) + "/" + filename;
+        lastUploadPath = lastUploadFontPath;
+        if (SD_MMC.exists(lastUploadFontPath)) SD_MMC.remove(lastUploadFontPath);
+        uploadFile = SD_MMC.open(lastUploadFontPath, FILE_WRITE);
+    } else {
+        uploadWriteFailed = true;
+        uploadErrorText = "Unsupported file type";
+        uploadResetBuf();
+        return false;
+    }
+    if (!uploadFile) {
+        uploadResetBuf();
+        uploadWriteFailed = true;
+        uploadErrorText = "SD open failed";
+        return false;
+    }
+    return true;
+}
+
+static void uploadWriteData(const uint8_t* data, size_t len) {
+    uploadBytesReceived += len;
+    if (uploadBytesReceived > uploadMaxBytes) {
+        uploadWriteFailed = true;
+        uploadErrorText = "File too large";
         uploadAbort();
         if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
         lastUploadPath = ""; lastUploadFontPath = ""; lastUploadBookPath = "";
+        return;
+    }
+    uploadWriteChunk(data, len);
+}
+
+static void uploadComplete(const String& rawFilename) {
+    const bool fontSetup = (currentState == STATE_FONT_SETUP);
+    if (!uploadFinish()) {
+        if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
+        lastUploadPath = ""; lastUploadFontPath = ""; lastUploadBookPath = "";
+    } else if (!lastUploadFontPath.isEmpty()) {
+        String path = lastUploadFontPath;
+        lastUploadFontPath = "";
+        lastUploadPath = "";
+        if (!applyFontFile(path)) {
+            uploadWriteFailed = true;
+            uploadErrorText = "Unsupported font: TrueType outlines (.ttf) required";
+            SD_MMC.remove(path);
+            TTFont::scanFonts(availableFonts);
+        } else {
+            TTFont::scanFonts(availableFonts);
+            if (fontSetup) {
+                // 首次字体引导完成：立即切换为正式传输模式
+                currentState = STATE_TRANSFER;
+                Serial.println("[FONT] First-time font setup complete");
+            }
+            // 设备端屏幕自动刷新，显示已加载字体
+            createTransferPage();
+            lv_scr_load(transferPage);
+            lv_refr_now(NULL);
+            lvgl_port_force_full_refresh();
+        }
+    } else {
+        String endLower = rawFilename;
+        endLower.toLowerCase();
+        if (endLower.endsWith(".txt")) {
+            String uploadedPath = lastUploadBookPath;
+            lastUploadBookPath = "";
+            lastUploadPath = "";
+            scanBookshelf();
+            if (!uploadedPath.isEmpty()) TextImport::startImport(uploadedPath);
+        } else if (endLower.endsWith(".raw")) {
+            // 屏保必须正好是一帧完整位图，校验通过后原子替换
+            const size_t expected = (size_t)(((EPD_WIDTH * EPD_BPP + 7) / 8) * EPD_HEIGHT);
+            String tmpPath = lastUploadPath;
+            lastUploadPath = "";
+            if (uploadBytesReceived == expected) {
+                if (SD_MMC.exists(SD_FILE_SCREENSAVER)) SD_MMC.remove(SD_FILE_SCREENSAVER);
+                hasScreenSaver = SD_MMC.rename(tmpPath.c_str(), SD_FILE_SCREENSAVER);
+            } else {
+                hasScreenSaver = false;
+            }
+            if (!hasScreenSaver && !tmpPath.isEmpty()) SD_MMC.remove(tmpPath.c_str());
+        } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
+            lastUploadPath = "";
+            musicPlayer.scanFolder(SD_DIR_MUSIC);
+        } else {
+            lastUploadPath = "";
+        }
+    }
+}
+
+static void uploadCancel() {
+    uploadAbort();
+    if (!lastUploadPath.isEmpty()) SD_MMC.remove(lastUploadPath.c_str());
+    lastUploadPath = ""; lastUploadFontPath = ""; lastUploadBookPath = "";
+}
+
+void handleFileUpload() {
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    String filename;
+    const UploadStage stage = uploadStage(data, len, filename);
+    if (stage == US_START) {
+        // RAW 二进制通道关闭 Nagle，减少 TCP 小包等待
+        server.client().setNoDelay(true);
+        uploadStart(filename);
+    } else if (stage == US_WRITE) {
+        uploadWriteData(data, len);
+    } else if (stage == US_END) {
+        uploadComplete(filename);
+    } else if (stage == US_ABORT) {
+        uploadCancel();
     }
 }
 

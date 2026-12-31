@@ -118,6 +118,12 @@ input[type="file"]::file-selector-button:focus{outline:none!important;box-shadow
 <div class="modal-overlay" id="delModal"><div class="modal-box"><div class="spinner"></div><p>正在删除中...</p></div></div>
 
 <script>
+// 二进制 RAW 上传：直接发送文件字节流，避免 multipart 逐字节解析造成的速度瓶颈
+function rawPost(url,blob,bar){
+  const x=new XMLHttpRequest();x.open('POST',url);
+  if(bar)x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';bar.textContent=p+'%'}};
+  return new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs(x.responseText):rj(x.responseText||'失败');x.onerror=()=>rj('网络');x.send(blob)})
+}
 function sw(i){['p0','p1','p2','p3','p4','p5'].forEach((p,j)=>{document.getElementById(p).style.display=j==i?'block':'none';document.getElementById('t'+j).className='tab'+(j==i?' active':'')})}
 async function doReset(){
   if(!confirm('确定重置配网信息？\n下次启动设备将进入配网模式'))return;
@@ -160,11 +166,8 @@ ub.onclick=async()=>{
   const bar=document.getElementById('ubar');
   lg('⬆️ '+file.name+' ('+file.size+' 字节原文件，由设备端处理编码与排版)');
   try{
-    // 原始文件直接上传，手机端不做任何编码检测/转换/排版预处理
-    const fd=new FormData();fd.append('file',file);
-    const x=new XMLHttpRequest();x.open('POST','/upload');
-    x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';bar.textContent=p+'%'}}
-    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
+    // 原始文件直接 RAW 上传，手机端不做任何编码检测/转换/排版预处理
+    await rawPost('/upload?name='+encodeURIComponent(file.name),file,bar)
     lg('✅ 上传完成，设备端正在后台处理编码检测与章节索引');pb.style.display='none';ub.disabled=false
   }catch(e){lg('❌ '+(e&&e.message?e.message:e),true);pb.style.display='none';ub.disabled=false}
 }
@@ -177,9 +180,7 @@ fub.onclick=async()=>{
   fub.disabled=true;
   lg('🔤 上传通用字体: '+file.name+' ('+file.size+' 字节)');
   try{
-    const fd=new FormData();fd.append('file',file);
-    const x=new XMLHttpRequest();x.open('POST','/upload');
-    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj(x.responseText||'字体解析失败，请确认是 TrueType 轮廓 .ttf 文件');x.onerror=()=>rj('网络错误');x.send(fd)})
+    await rawPost('/upload?name='+encodeURIComponent(file.name),file).catch(e=>{throw (e==='失败'||e==='网络')?'字体解析失败，请确认是 TrueType 轮廓 .ttf 文件':e})
     lg('✅ 字体已上传并自动加载，可在「设置 → 字体 / 字号」中切换')
   }catch(e){lg('❌ 字体上传: '+(e&&e.message?e.message:e),true)}
   fub.disabled=false
@@ -388,10 +389,7 @@ mub.onclick=async()=>{
     const file=files[i];
     lg('⬆️ ('+(i+1)+'/'+files.length+') '+file.name);
     try{
-      const fd=new FormData();fd.append('file',file);
-      const x=new XMLHttpRequest();x.open('POST','/upload');
-      x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';bar.textContent=p+'%'}}
-      await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
+      await rawPost('/upload?name='+encodeURIComponent(file.name),file,bar)
       ok++;lg('✅ '+file.name+' 完成');
     }catch(e){fail++;lg('❌ '+file.name+' '+e,true)}
   }
@@ -404,11 +402,8 @@ iub.onclick=async()=>{
   const pb=document.getElementById('iupb');pb.style.display='block';
   const bar=document.getElementById('ibar');
   const blob=new Blob([window._1bitRaw],{type:'application/octet-stream'});
-  const fd=new FormData();fd.append('file',blob,'screensaver.raw');
   lg('⬆️ 上传屏保...');
-  try{const x=new XMLHttpRequest();x.open('POST','/upload');
-    x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';bar.textContent=p+'%'}}
-    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
+  try{await rawPost('/upload?name=screensaver.raw',blob,bar)
     lg('✅ 屏保上传完成');pb.style.display='none';iub.disabled=false
   }catch(e){lg('❌ '+e,true);iub.disabled=false}
 }
@@ -423,10 +418,7 @@ aub.onclick=async()=>{
   const file=afi.files[0];
   lg('⏰ 上传闹钟音频: '+file.name);
   try{
-    const fd=new FormData();fd.append('file',file);
-    const x=new XMLHttpRequest();x.open('POST','/upload-alarm');
-    x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';bar.textContent=p+'%'}}
-    await new Promise((rs,rj)=>{x.onload=()=>x.status===200?rs():rj('失败');x.onerror=()=>rj('网络');x.send(fd)})
+    await rawPost('/upload-alarm',file,bar)
     lg('✅ 闹钟音频上传完成');pb.style.display='none';aub.disabled=false
   }catch(e){lg('❌ 闹钟音频上传: '+e,true);aub.disabled=false}
 }

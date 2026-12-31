@@ -33,7 +33,7 @@
 |------|------|
 | MCU | 微雪 ESP32-S3-ePaper-1.54（V1: ESP32-S3FH4R2 4MB Flash + 2MB PSRAM；V2: ESP32-S3-PICO-1-N8R8 8MB Flash + 8MB PSRAM，240MHz，OPI PSRAM） |
 | 屏幕 | 1.54″ 黑白墨水屏 GDEY0154D67（SPI, SSD1680/SSD1681 系列驱动, 200×200, 1bpp, 全刷 2s / 局刷 0.3s） |
-| 存储 | SD 卡 (SDMMC 1-bit 模式, 20MHz) |
+| 存储 | SD 卡 (SDMMC 1-bit 模式, 40MHz High Speed，与微雪官方一致) |
 | 音频 | ES8311 Codec (I2S) + 功放 |
 | 电源 | 锂电池 + ADC 电量检测 |
 | 按键 | PWR (GPIO18) + BOOT (GPIO0) |
@@ -284,6 +284,7 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 
 - 设备连接到已配置的 WiFi 路由器，屏幕显示局域网 IP
 - 手机/电脑浏览器访问该 IP，可上传和删除文件
+- **RAW 二进制直传**：所有上传改用 HTTP RAW 字节流（`x.send(file)` + `Content-Length`，文件名经 `?name=` 传递），绕过 `WebServer` multipart 的逐字节 `client.read()` 解析；后端按 1436B 块 `readBytes()` 收包并累积到 32KB PSRAM 缓冲后写 SD，关闭 TCP Nagle
 - **TXT 原文件直传**：手机端不做任何编码检测、格式化或转码，直接以原始字节 POST 到设备；ESP32-S3 收到后在后台以 8KB 分片流式检测编码并转换为 UTF-8，采用原子替换（`tmp → rename backup → rename final → delete backup`）保证文件完整性
 - 支持编码：UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE / GBK / GB18030 / Big5；编码检测采样上限 64KB，耗时与文件大小无关
 - 支持的文件类型：
@@ -380,11 +381,12 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 |------|------|------|
 | 配置一致性 | 硬件参数散落、`src/codec_board/codec_init.c` 与 `board_cfg.h` 独立定义；存在引脚越界/冲突风险 | 23 个 GPIO 与屏幕/SD/I2C/I2S/ADC 参数集中到 `pins_config.h`；`EPaper_Clock.ino` 加编译期 `static_assert`，QEMU 目标机测试逐项比对 `board_cfg_data` |
 | EPD 显示 | `EPD_SetWindows()` 参数维度与面板扫描方向错位；BUSY 有效电平与超时未真正驱动等待；帧缓冲从 PSRAM 分配可能被 SPI DMA 拒绝 | `EPD_SetWindows(0, Height - 1, Width - 1, 0)`（与微雪官方 `SetWindows(0, Width-1, Height-1, 0)` 在 200×200 等价）；`EPD_BUSY_ACTIVE_LEVEL` / `EPD_BUSY_TIMEOUT_MS` 接入 `read_busy()`；帧缓冲固定内部 DMA 内存 `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`，LVGL 绘制缓冲按 `EPD_BUFFER_IN_PSRAM` 分配 |
-| 电源与 ADC | 低有效电源轨在 `gpio_config` 后默认低电平，构造期提前上电；ADC 校准失败 `ESP_ERROR_CHECK` 直接 abort；电量正好落在放电表下界时返回 0% | 构造时显式 `POWER_EPD_OFF()` / `POWER_Audio_OFF()` / `VBAT_POWER_ON()`；ADC 初始化与校准失败改为线性估算退化；百分比比较改为 `>=` |
+| 电源与 ADC | 低有效电源轨在 `gpio_config` 后默认低电平，构造期提前上电；ADC 校准失败 `ESP_ERROR_CHECK` 直接 abort；电量正好落在放电表下界时返回 0% | 构造时显式 `POWER_EPD_OFF()` / `POWER_Audio_OFF()` / `VBAT_POWER_ON()`；ADC 校准失败直接报告不可用，不做比例估算；百分比比较改为 `>=` |
 | SD 生命周期 | 默认 `maxOpenFiles=5` 不足（书籍、章节索引、页索引、字体、上传、音乐、配置可同时打开）；锁屏/关机卸载 FATFS 前未取消后台任务与文件句柄 | `SD_MAX_OPEN_FILES 16`；新增 `enterLockScreen()` / `resumeFromLockScreen()` / `performShutdown()` 按序停止音乐、取消 `TextImport`、关闭 Reader、卸载 `TTFont`、最后 `SD_MMC.end()`；打开书籍前等待同文件后台转码完成 |
 | 任务与栈 | `TextImport::detect()` 64KB 采样缓冲与读写缓冲占用主循环栈；`ChapterManager` 取消等待过短且采样循环无取消点 | 主循环栈 `SET_LOOP_TASK_STACK_SIZE(16 * 1024)`；大缓冲改 PSRAM 优先 + 堆回退；新增 `TextImport::cancelImport()` / `isRunning()` / `currentPath()`，后台索引取消等待 5s 并在采样与 8KB 分片循环插入取消点 |
 | 音频 / I2C | `audio_bsp_init()` 的 `ESP_ERROR_CHECK` + `assert(playback != NULL)` 与 `i2c_master_Init()` abort 会导致非核心外设异常整机崩溃 | 改为 `bool` 返回与错误日志；`MusicPlayer::init()` 透传真实结果，失败自动关闭音频电源并禁用音乐，不影响阅读 |
 | 上传原子性 | 上传中断或长度不符会破坏原屏保/闹钟文件，异常路径残留半写文件 | 屏保 `.raw` 校验长度后原子替换，闹钟音频写 `.tmp` 后替换；异常/超限/ABORTED 清理半写文件与路径状态 |
+| 上传吞吐 | `multipart/form-data` 逐字节解析 + SD 20MHz + 8KB 缓冲导致十几 MB 文件耗时数分钟 | 前端切至 RAW 二进制直传（`client.readBytes()` 块读，无边界状态机）；SD 按微雪官方 40MHz High Speed 1-bit 挂载（不格式化、无降频兜底）；32KB PSRAM 写入缓冲、`setNoDelay(true)` |
 | LVGL 配置 | 根目录 `lv_conf.h` 与 `lib/lvgl/src/lv_conf.h` 两份配置不一致，实际编译未使用根目录修改；`lvgl_custom_realloc()` 扩容失败时按新 size 拷贝旧指针越界读 | `lib/lvgl/src/lv_conf.h` 转发至根目录唯一配置；`realloc` 按 `heap_caps_get_allocated_size()` 取旧大小按 `min(old, new)` 拷贝，释放改用 `heap_caps_free` |
 
 ### 验证方式与结果
@@ -414,7 +416,7 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 | 项目 | 确认内容 |
 |------|----------|
 | 屏幕 | 物理显示方向、BUSY 时序与 5s 超时、全刷/局刷残影与 `EPD_BUSY_ACTIVE_LEVEL` |
-| SD 卡 | 20MHz / 1-bit 模式在真实卡上的稳定性、16 个并发文件句柄上限 |
+| SD 卡 | 40MHz High Speed / 1-bit 模式在真实卡上的稳定性、16 个并发文件句柄上限 |
 | 音频 | ES8311 实际 I2C 地址、NS4168 使能时序、I2S 引脚与音量 |
 | 电池 | ADC GPIO4 分压比 `BAT_VOLTAGE_DIVIDER=2.0f` 与放电曲线实测校准 |
 | 按键与唤醒 | PWR/BOOT 长按、双击、深度睡眠唤醒，以及锁屏唤醒后 EPD 重新初始化 |

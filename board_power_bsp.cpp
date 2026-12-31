@@ -89,8 +89,9 @@ void board_power_bsp_t::initADC() {
         .bitwidth = BAT_ADC_BITWIDTH,
     };
     if (adc_cali_create_scheme_curve_fitting(&cali_config, &adc_cali_handle) != ESP_OK) {
-        adc_cali_handle = nullptr;   // 无校准数据时回退到比例换算
-        log_w("ADC calibration unavailable, using linear estimate");
+        adc_cali_handle = nullptr;
+        log_e("ADC calibration unavailable");
+        return;
     }
 
     adc_oneshot_unit_init_cfg_t init_config = {
@@ -141,12 +142,8 @@ bool board_power_bsp_t::readAverageVoltage(float &outVoltage) {
 
     int avg_raw = (int)(sum_raw / valid_samples);
     int voltage_mv = 0;
-    if (adc_cali_handle) {
-        if (adc_cali_raw_to_voltage(adc_cali_handle, avg_raw, &voltage_mv) != ESP_OK) return false;
-    } else {
-        // 12dB 衰减满量程约 3100mV
-        voltage_mv = (int)((int64_t)avg_raw * 3100 / 4095);
-    }
+    if (!adc_cali_handle) return false;
+    if (adc_cali_raw_to_voltage(adc_cali_handle, avg_raw, &voltage_mv) != ESP_OK) return false;
     outVoltage = (voltage_mv / 1000.0f) * BAT_VOLTAGE_DIVIDER;
     return true;
 }
