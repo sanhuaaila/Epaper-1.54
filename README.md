@@ -116,6 +116,27 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 > 4MB `Huge APP` 分区是兼容基线：它在微雪 V1（4MB Flash）、V2（8MB Flash）及 16MB Flash 版本上都能正常烧录启动（固件约 1.58MB < 3MB APP，bootloader 仅使用前 4MB）。如果确认手上是 8MB/16MB Flash 且需要更大的 FATFS 分区，可通过下方 `WAVESHARE_FLASH` 切换，或在 Arduino IDE 中改选对应分区方案。
 
+#### 不确定 Flash 容量时怎么办？
+
+**不需要先确定，直接按上表烧录即可**：`Flash Size = 4MB (32Mb)`、`Partition Scheme = Huge APP (3MB No OTA/1MB SPIFFS)`、`Flash Mode = QIO 80MHz`、`PSRAM = OPI PSRAM`。理由：
+
+- 该分区的 bootloader、分区表与 3MB APP 全部落在前 4MB 地址空间内，任何 ≥4MB 的 Flash 都能容纳；
+- 本项目的字体、书籍、屏保、音乐全部存放在 **SD 卡**，不使用片内 SPIFFS / FATFS 分区，所以 4MB 基线不会造成功能缺失；
+- 反过来说，在不确定时选 `16MB Flash (3M APP/9.9MB FATFS)` 反而有风险：分区表声明超出 4/8MB 物理容量，可能导致启动校验失败。
+
+烧录后打开 Arduino IDE 串口监视器（115200），第一行会打印实测容量，例如 `[HW] Flash=8MB @ 80MHz, PSRAM=8MB`。也可以不烧本固件，用以下任一方式独立确认：
+
+| 方法 | 操作 | 判读 |
+|------|------|------|
+| 串口实测 | 上传本固件后看 `[HW] Flash=... PSRAM=...` | 直接给出驱动识别的真实容量 |
+| esptool 读 ID | `esptool.py --port <串口> flash_id`（未自动进下载模式时按住 BOOT 再点 RESET） | `Detected flash size: 4MB / 8MB / 16MB`；芯片如 `W25Q32`=4MB、`W25Q64`=8MB、`W25Q128`=16MB |
+| 模组丝印 | 看板载 ESP32-S3 模组激光字 | `ESP32-S3FH4R2` = 4MB Flash + 2MB PSRAM；`ESP32-S3-PICO-1-N8R8` = 8MB Flash + 8MB PSRAM |
+
+**两个比容量更容易踩的坑**：
+
+1. `Flash Mode` 必须选 **QIO 80MHz**（普通 QSPI Flash），不要选 OPI Flash 模式；`OPI` 是板载 **PSRAM** 的模式，选错会直接无法启动，与 Flash 容量无关。
+2. `PSRAM` 必须选 **OPI PSRAM**，不要选 Disabled；LVGL 80KB RGB565 绘制缓冲优先在 PSRAM 分配，禁用后虽会回退内部内存，但会显著挤压堆空间。
+
 ### 3. 编译上传
 
 打开 `EPaper_Clock.ino`，点击上传即可。

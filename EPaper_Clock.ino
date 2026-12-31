@@ -536,6 +536,12 @@ void setup() {
     delay(100);
     delay(500);
 
+    // 启动时实测并打印板载 Flash / PSRAM 容量，便于核对 Arduino 开发板选项
+    Serial.printf("[HW] Flash=%uMB @ %uMHz, PSRAM=%uMB\n",
+                  (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
+                  (unsigned)(ESP.getFlashChipSpeed() / 1000000),
+                  (unsigned)(ESP.getPsramSize() / (1024 * 1024)));
+
     i2c_master_Init();
 
     // 深度睡眠唤醒后 BUTTON_PWR 处于 RTC GPIO hold 状态（见 EnableDeepLowPowerMode），
