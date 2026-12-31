@@ -733,14 +733,22 @@ bool Reader::pageIndexReset(uint32_t startOffset, uint32_t chapter) {
 }
 
 bool Reader::pageIndexAppend(uint32_t startOffset, uint32_t chapter) {
-    if (!pageIndexFile) return pageIndexReset(startOffset, chapter);
+    if (!pageIndexFile) {
+        Serial.printf("[Reader] FATAL: page index file not open\n");
+        return false;
+    }
     uint32_t pos = PAGE_INDEX_HEADER + pageIndexCount * PAGE_INDEX_REC;
-    if (!pageIndexFile.seek(pos)) return pageIndexReset(startOffset, chapter);
+    if (!pageIndexFile.seek(pos)) {
+        Serial.printf("[Reader] FATAL: page index seek failed at %lu\n", (unsigned long)pos);
+        return false;
+    }
     uint8_t rec[PAGE_INDEX_REC];
     putLE32(rec + 0, startOffset);
     putLE32(rec + 4, chapter);
-    if (pageIndexFile.write(rec, sizeof(rec)) != sizeof(rec))
-        return pageIndexReset(startOffset, chapter);
+    if (pageIndexFile.write(rec, sizeof(rec)) != sizeof(rec)) {
+        Serial.printf("[Reader] FATAL: page index write failed at %lu\n", (unsigned long)pos);
+        return false;
+    }
     pageIndexCount++;
     pageIndexPos = pageIndexCount - 1;
     return true;

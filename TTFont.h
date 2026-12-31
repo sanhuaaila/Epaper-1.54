@@ -174,7 +174,7 @@ private:
     lv_font_t               lvFont_{};
 };
 
-// UI 统一字体入口：未加载时返回 LVGL 内置最小 ASCII 字体
+// UI 业务字体入口：仅返回真实已加载的 SD 卡 TTF；未加载时返回 nullptr（不静默替换为内置 ASCII 字体）
 const lv_font_t* appFont();
 
 #endif

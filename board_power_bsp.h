@@ -18,7 +18,6 @@ private:
     adc_oneshot_unit_handle_t adc_handle;
     adc_cali_handle_t adc_cali_handle;
 
-    float lastVoltage;
     bool hasDisplayPercent;
     uint8_t displayPercent;
 
@@ -39,8 +38,8 @@ public:
     void VBAT_POWER_ON();
     void VBAT_POWER_OFF();
 
-    float getBatteryVoltage();
-    uint8_t getBatteryPercent();
+    bool getBatteryVoltage(float &outVoltage);
+    bool getBatteryPercent(uint8_t &outPercent);
 
     void EnableDeepLowPowerMode();
     void EnterLowPowerMode();

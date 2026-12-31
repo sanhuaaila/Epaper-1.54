@@ -4,6 +4,9 @@
 #include "pins_config.h"
 #include "lvgl.h"
 
+// 固件版本（与 GitHub Release 标签 v1.0.1 一致，启动串口实测打印）
+#define APP_VERSION    "1.0.1"
+
 // 屏幕尺寸（UI 层统一使用这两个宏，适配不同尺寸屏幕只需改 pins_config.h 中的 EPD_WIDTH/HEIGHT）
 #define SCREEN_WIDTH   EPD_WIDTH
 #define SCREEN_HEIGHT  EPD_HEIGHT
@@ -36,10 +39,11 @@
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 
 // UI 字体：运行时从 SD 卡 /fonts/*.ttf 流式加载（不编译进固件）
-// 所有 UI 代码统一通过 APP_FONT 引用；切换字号/字体只需 TTFont::instance().load(path, size)
-// LVGL 仅保留最小 ASCII 默认字体用于启动前英文提示
+// 所有业务页面统一通过 APP_FONT 引用；切换字号/字体只需 TTFont::instance().load(path, size)
 const lv_font_t* appFont();
 #define APP_FONT  (*appFont())
+// 仅用于未加载 TTF 时的英文引导/硬件故障提示页；绝不参与业务页面渲染
+#define BOOT_GUIDE_FONT  (&lv_font_montserrat_12)
 
 // 字号 7 档（设置页上下可调节，单 TTF 文件实时光栅化）
 #define FONT_SIZE_LEVEL_COUNT 7

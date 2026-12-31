@@ -132,7 +132,7 @@ void createSettingsPage();
 void updateSettingsHighlight();
 void updateSettingsDisplay();
 bool loadSettings();
-void saveSettings();
+bool saveSettings();
 bool applyFontFile(const String& path);     // 切换 SD 卡字体文件并重新排版当前书
 bool applyFontSize(uint8_t size);           // 切换字号并重新排版当前书
 void applyLayoutOptimize(bool on);          // 切换排版优化并重新排版当前页
@@ -186,7 +186,7 @@ void updateAlarmHighlight();
 void updateAlarmDisplay();
 void createAlarmFirePage();
 bool loadAlarm();
-void saveAlarm();
+bool saveAlarm();
 bool hasAlarmSound();                // 检查闹钟音频文件是否存在
 void playAlarmSound();               // 播放闹钟音频（音量 ALARM_VOLUME，循环播放）
 void stopAlarmSound();               // 停止闹钟音频
@@ -226,7 +226,7 @@ void startTransferMode();
 void stopWiFiMode();
 // 加载/保存/清除 WiFi 配置
 bool loadWiFiConfig();
-void saveWiFiConfig(const String& ssid, const String& password, int fail);
+bool saveWiFiConfig(const String& ssid, const String& password, int fail);
 void clearWiFiConfig();
 // 尝试 STA 连接（阻塞式，带超时）
 // 返回值：0=成功, 1=密码/认证错误, 2=超时/其他错误
@@ -293,7 +293,7 @@ extern int musicSettingsFocus;  // 0=播放模式, 1=音量, 2=返回, 3=退出
 #define MUSIC_CACHE_PATH SD_FILE_MUSIC_CACHE
 
 // 缓存操作
-void saveMusicCache();
+bool saveMusicCache();
 void loadMusicCache();
 
 // UI 创建和更新

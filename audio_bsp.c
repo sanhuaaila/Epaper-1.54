@@ -34,9 +34,14 @@ bool audio_bsp_init(void) {
     return true;
 }
 
-void audio_set_volume(uint8_t vol) {
-    if (!playback) return;
-    esp_codec_dev_set_out_vol(playback, (float)vol);
+bool audio_set_volume(uint8_t vol) {
+    if (!playback) return false;
+    int err = esp_codec_dev_set_out_vol(playback, (float)vol);
+    if (err != ESP_CODEC_DEV_OK) {
+        printf("[AUDIO] set_volume failed: %d\n", err);
+        return false;
+    }
+    return true;
 }
 
 bool audio_play_start(int sample_rate, int channels, int bits_per_sample) {
@@ -52,13 +57,19 @@ bool audio_play_start(int sample_rate, int channels, int bits_per_sample) {
     return err == ESP_CODEC_DEV_OK;
 }
 
-void audio_play_write(const void *data, size_t len) {
-    if (!playback || len == 0) return;
-    esp_codec_dev_write(playback, (void *)data, len);
+bool audio_play_write(const void *data, size_t len) {
+    if (!playback || len == 0) return false;
+    int err = esp_codec_dev_write(playback, (void *)data, len);
+    if (err != ESP_CODEC_DEV_OK) {
+        printf("[AUDIO] write failed: %d len=%u\n", err, (unsigned)len);
+        return false;
+    }
+    return true;
 }
 
 void audio_play_stop(void) {
     printf("[AUDIO] play_stop\n");
     if (!playback) return;
-    esp_codec_dev_close(playback);
+    int err = esp_codec_dev_close(playback);
+    if (err != ESP_CODEC_DEV_OK) printf("[AUDIO] close failed: %d\n", err);
 }

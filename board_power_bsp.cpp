@@ -24,7 +24,6 @@ board_power_bsp_t::board_power_bsp_t(uint8_t _epd_power_pin, uint8_t _audio_powe
     vbat_active_level(_vbat_active_level),
     adc_handle(nullptr),
     adc_cali_handle(nullptr),
-    lastVoltage(0.0f),
     hasDisplayPercent(false),
     displayPercent(0)
 {
@@ -124,38 +123,33 @@ void board_power_bsp_t::initADC() {
     }
 }
 
-// 硬件过采样：BAT_ADC_SAMPLES 次 ADC 采样取平均，抑制单次读数噪声
+// 硬件过采样：BAT_ADC_SAMPLES 次 ADC 采样全部成功才输出平均电压，任一失败即报不可用
 bool board_power_bsp_t::readAverageVoltage(float &outVoltage) {
-    if (!adc_handle) return false;
+    if (!adc_handle || !adc_cali_handle) return false;
     int64_t sum_raw = 0;
-    int valid_samples = 0;
 
     for (int i = 0; i < BAT_ADC_SAMPLES; i++) {
         int raw_value = 0;
-        if (adc_oneshot_read(adc_handle, BAT_ADC_CHANNEL, &raw_value) == ESP_OK) {
-            sum_raw += raw_value;
-            valid_samples++;
+        if (adc_oneshot_read(adc_handle, BAT_ADC_CHANNEL, &raw_value) != ESP_OK) {
+            log_e("ADC sample %d/%d failed", i + 1, BAT_ADC_SAMPLES);
+            return false;
         }
+        sum_raw += raw_value;
         delay(BAT_ADC_SAMPLE_DELAY_MS);
     }
-    if (valid_samples == 0) return false;
 
-    int avg_raw = (int)(sum_raw / valid_samples);
+    int avg_raw = (int)(sum_raw / BAT_ADC_SAMPLES);
     int voltage_mv = 0;
-    if (!adc_cali_handle) return false;
-    if (adc_cali_raw_to_voltage(adc_cali_handle, avg_raw, &voltage_mv) != ESP_OK) return false;
+    if (adc_cali_raw_to_voltage(adc_cali_handle, avg_raw, &voltage_mv) != ESP_OK) {
+        log_e("ADC calibration conversion failed");
+        return false;
+    }
     outVoltage = (voltage_mv / 1000.0f) * BAT_VOLTAGE_DIVIDER;
     return true;
 }
 
-float board_power_bsp_t::getBatteryVoltage() {
-    float voltage;
-    if (readAverageVoltage(voltage)) {
-        lastVoltage = voltage;
-    } else {
-        log_e("ADC sampling failed, keeping last voltage %.3fV", lastVoltage);
-    }
-    return lastVoltage;
+bool board_power_bsp_t::getBatteryVoltage(float &outVoltage) {
+    return readAverageVoltage(outVoltage);
 }
 
 // 锂电池放电曲线查表法（电池参数与曲线定义在 pins_config.h）
@@ -179,14 +173,17 @@ uint8_t board_power_bsp_t::voltageToPercent(float voltage) {
     return 0;
 }
 
-uint8_t board_power_bsp_t::getBatteryPercent() {
-    uint8_t percent = voltageToPercent(getBatteryVoltage());
+bool board_power_bsp_t::getBatteryPercent(uint8_t &outPercent) {
+    float voltage;
+    if (!readAverageVoltage(voltage)) return false;
+    uint8_t measured = voltageToPercent(voltage);
     // 百分比变化达到配置阈值才更新显示，避免 EPD 频繁刷新与读数跳变
-    if (!hasDisplayPercent || abs((int)percent - (int)displayPercent) >= BAT_DISPLAY_DELTA_PCT) {
-        displayPercent = percent;
+    if (!hasDisplayPercent || abs((int)measured - (int)displayPercent) >= BAT_DISPLAY_DELTA_PCT) {
+        displayPercent = measured;
         hasDisplayPercent = true;
     }
-    return displayPercent;
+    outPercent = displayPercent;
+    return true;
 }
 
 void board_power_bsp_t::EnableDeepLowPowerMode() {

@@ -180,7 +180,7 @@ fub.onclick=async()=>{
   fub.disabled=true;
   lg('🔤 上传通用字体: '+file.name+' ('+file.size+' 字节)');
   try{
-    await rawPost('/upload?name='+encodeURIComponent(file.name),file).catch(e=>{throw (e==='失败'||e==='网络')?'字体解析失败，请确认是 TrueType 轮廓 .ttf 文件':e})
+    await rawPost('/upload?name='+encodeURIComponent(file.name),file).catch(e=>{throw e==='网络'?'网络连接失败':(e==='失败'?'字体解析失败，请确认是 TrueType 轮廓 .ttf 文件':e)})
     lg('✅ 字体已上传并自动加载，可在「设置 → 字体 / 字号」中切换')
   }catch(e){lg('❌ 字体上传: '+(e&&e.message?e.message:e),true)}
   fub.disabled=false

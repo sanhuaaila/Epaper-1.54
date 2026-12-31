@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <esp_heap_caps.h>
+#include "pins_config.h"
 
 /*====================
    COLOR SETTINGS
@@ -67,25 +68,17 @@
 
 #else       /*LV_MEM_CUSTOM*/
     #define LV_MEM_CUSTOM_INCLUDE <esp_heap_caps.h>   /*Header for the dynamic memory function*/
-    /* Prefer PSRAM; fall back to internal 8-bit heap */
+    /* 编译期内存能力决策：真机固定 PSRAM 分配，失败即报 OOM，不做内部堆回退 */
+    #if BOARD_HAS_PSRAM
+    #define LVGL_MEM_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+    #else
+    #define LVGL_MEM_CAPS (MALLOC_CAP_8BIT)
+    #endif
     static inline void* lvgl_custom_alloc(size_t size) {
-        void* ptr = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        return ptr ? ptr : heap_caps_malloc(size, MALLOC_CAP_8BIT);
+        return heap_caps_malloc(size, LVGL_MEM_CAPS);
     }
     static inline void* lvgl_custom_realloc(void* ptr, size_t size) {
-        if (!ptr) {
-            return lvgl_custom_alloc(size);
-        }
-        void* new_ptr = heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (new_ptr) return new_ptr;
-        // PSRAM realloc 失败：按实际已分配大小迁移（不能按新 size 拷贝，会越界读）
-        size_t old_size = heap_caps_get_allocated_size(ptr);
-        new_ptr = lvgl_custom_alloc(size);
-        if (new_ptr) {
-            memcpy(new_ptr, ptr, old_size < size ? old_size : size);
-            heap_caps_free(ptr);
-        }
-        return new_ptr;
+        return heap_caps_realloc(ptr, size, LVGL_MEM_CAPS);
     }
     #define LV_MEM_CUSTOM_ALLOC   lvgl_custom_alloc
     #define LV_MEM_CUSTOM_FREE    heap_caps_free

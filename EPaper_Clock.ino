@@ -187,6 +187,8 @@ ButtonHandler btnBoot(BUTTON_BOOT, (BUTTON_ACTIVE_LEVEL == 0),
 
 // 启动完成标志：setup() 跑完、主页加载好之后再置 true，此前定时器不采样按键
 bool g_bootComplete = false;
+// 致命硬件故障（如 SD 挂载失败）：停在英文错误页，禁止业务状态机继续运行
+bool g_hardwareHalted = false;
 
 // 硬件定时器：每 2ms 采样按键，避免 EPD 阻塞导致按键丢失
 static esp_timer_handle_t btnTimerHandle = NULL;
@@ -233,16 +235,22 @@ bool lockScreenLowPower = false;
 unsigned long lockScreenStartTime = 0;  // 锁屏开始时间（用于自动关机计时）
 
 // 音频延迟初始化：首次进入音乐界面时才开启音频电源和初始化 Codec
+// 返回 true=硬件就绪, false=明确失败（调用方必须提示用户，不得静音降级）
 bool audioInitialized = false;
-static void ensureAudioInit() {
-    if (audioInitialized) return;
+static bool ensureAudioInit() {
+    if (audioInitialized) return true;
+    if (!get_power_handle()) {
+        Serial.println("[AUDIO] FATAL: power handle unavailable");
+        return false;
+    }
     get_power_handle()->POWER_Audio_ON();
-    // Codec/I2S 初始化失败时保持未初始化状态（不 abort），后续功能退化为静音
     audioInitialized = musicPlayer.init();
     if (!audioInitialized) {
         get_power_handle()->POWER_Audio_OFF();
-        Serial.println("[AUDIO] init failed, music disabled");
+        Serial.println("[AUDIO] FATAL: codec/I2S init failed");
+        return false;
     }
+    return true;
 }
 
 // 非阻塞 toast 覆盖层（替代 vTaskDelay 阻塞方式）
@@ -292,6 +300,8 @@ void processKeyEvents();
 void updateMenuSelection();
 void updateBatteryDisplay();
 
+static void showBootErrorPage(const char *line1, const char *line2 = NULL);
+
 // ========== 锁屏进出（统一 SD/字体/后台任务生命周期） ==========
 // 进入锁屏：必须先渲染屏保（依赖 SD 与字体），再释放全部持有 SD 句柄的任务/对象并卸载 FATFS
 static void enterLockScreen() {
@@ -311,7 +321,8 @@ static void enterLockScreen() {
 }
 
 // 退出锁屏：恢复供电、重新初始化掉电丢失配置的 EPD、重挂 SD 并重载字体
-static void resumeFromLockScreen() {
+// 返回 false=SD 挂载或字体加载失败，调用方不得继续进入中文业务界面
+static bool resumeFromLockScreen() {
     lockScreenLowPower = false;
     setPowerMode(false);
     board_power_bsp_t *p = get_power_handle();
@@ -326,17 +337,26 @@ static void resumeFromLockScreen() {
     audioInitialized = false;
     if (!sdMounted) {
         sdMounted = mountSDCard();
-        if (sdMounted) {
-            TTFont::scanFonts(availableFonts);
-            if (settingsFontPath.isEmpty() || !SD_MMC.exists(settingsFontPath)) {
-                settingsFontPath = TTFont::defaultFontPath();
-            }
-            if (!settingsFontPath.isEmpty()) {
-                TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
-            }
-            scanBookshelf();
+        if (!sdMounted) {
+            Serial.println("[SD] FATAL: remount failed on lock screen resume");
+            g_hardwareHalted = true;
+            showBootErrorPage("SD mount failed", "Hold BOOT to reboot");
+            return false;
         }
+        TTFont::scanFonts(availableFonts);
+        if (settingsFontPath.isEmpty() || !SD_MMC.exists(settingsFontPath)) {
+            settingsFontPath = TTFont::defaultFontPath();
+        }
+        if (settingsFontPath.isEmpty() ||
+            !TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize)) {
+            Serial.printf("[FONT] FATAL: reload failed: %s\n", settingsFontPath.c_str());
+            g_hardwareHalted = true;
+            showBootErrorPage("Font load failed", "Hold BOOT to reboot");
+            return false;
+        }
+        scanBookshelf();
     }
+    return true;
 }
 
 // 功率管理
@@ -388,6 +408,31 @@ static void showToast(const char *text, int w, int h) {
     lv_label_set_text(tip, text);
     lv_obj_center(tip);
     g_toastStartTime = millis();
+}
+
+// 硬件故障英文错误页：仅使用 BOOT_GUIDE_FONT 与引导字体行高，绝不依赖未加载的 APP_FONT
+static lv_obj_t *bootErrorPage = NULL;
+static void showBootErrorPage(const char *line1, const char *line2) {
+    if (bootErrorPage) lv_obj_del(bootErrorPage);
+    bootErrorPage = lv_obj_create(NULL);
+    lv_obj_set_size(bootErrorPage, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_style_bg_color(bootErrorPage, lv_color_white(), 0);
+    const int lh = BOOT_GUIDE_FONT->line_height;
+    lv_obj_t *l1 = lv_label_create(bootErrorPage);
+    lv_obj_set_style_text_font(l1, BOOT_GUIDE_FONT, 0);
+    lv_obj_set_style_text_color(l1, lv_color_black(), 0);
+    lv_label_set_text(l1, line1);
+    lv_obj_align(l1, LV_ALIGN_CENTER, 0, line2 ? -lh / 2 : 0);
+    if (line2) {
+        lv_obj_t *l2 = lv_label_create(bootErrorPage);
+        lv_obj_set_style_text_font(l2, BOOT_GUIDE_FONT, 0);
+        lv_obj_set_style_text_color(l2, lv_color_black(), 0);
+        lv_label_set_text(l2, line2);
+        lv_obj_align(l2, LV_ALIGN_CENTER, 0, lh / 2);
+    }
+    lv_scr_load(bootErrorPage);
+    lv_refr_now(NULL);
+    lvgl_port_force_full_refresh();
 }
 
 // 完整的 NTP 同步流程：连接 WiFi → 同步 NTP → 断开 WiFi
@@ -487,9 +532,9 @@ static void checkAlarmFire() {
     alarmLastFiredEpoch = nowEpoch;
     Serial.printf("[ALARM] Firing! %02d:%02d\n", alarmHour, alarmMinute);
 
-    // 如果在锁屏状态，先唤醒（恢复电源、EPD、SD）
+    // 如果在锁屏状态，先唤醒（恢复电源、EPD、SD）；唤醒失败不得继续渲染中文闹钟页
     if (currentState == STATE_LOCKSCREEN) {
-        resumeFromLockScreen();
+        if (!resumeFromLockScreen()) return;
     }
 
     // 显示闹钟响起页面
@@ -515,8 +560,11 @@ void playAlarmSound() {
         Serial.println("[ALARM] No alarm sound file, skipping playback");
         return;
     }
-    // 确保音频硬件已初始化
-    ensureAudioInit();
+    // 确保音频硬件已初始化；失败直接暴露，不静音假装响铃
+    if (!ensureAudioInit()) {
+        Serial.println("[ALARM] FATAL: audio hardware unavailable, alarm silent");
+        return;
+    }
     // 设置闹钟音量
     musicPlayer.setVolume(ALARM_VOLUME);
     // 直接播放 alarm.mp3（mp3 格式），playbackTask 会循环播放
@@ -536,13 +584,16 @@ void setup() {
     delay(100);
     delay(500);
 
-    // 启动时实测并打印板载 Flash / PSRAM 容量，便于核对 Arduino 开发板选项
+    // 启动时实测并打印固件版本与板载 Flash / PSRAM 容量，便于核对 Arduino 开发板选项
+    Serial.printf("[FW] EPaper Clock v%s\n", APP_VERSION);
     Serial.printf("[HW] Flash=%uMB @ %uMHz, PSRAM=%uMB\n",
                   (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
                   (unsigned)(ESP.getFlashChipSpeed() / 1000000),
                   (unsigned)(ESP.getPsramSize() / (1024 * 1024)));
 
-    i2c_master_Init();
+    if (!i2c_master_Init()) {
+        Serial.println("[I2C] FATAL: I2C bus unavailable, audio features will report failure");
+    }
 
     // 深度睡眠唤醒后 BUTTON_PWR 处于 RTC GPIO hold 状态（见 EnableDeepLowPowerMode），
     // 需释放 hold 才能让按键恢复正常工作。
@@ -572,25 +623,34 @@ void setup() {
     lvgl_port_init();
     delay(500);
 
-    // 先挂载 SD 并加载外挂字体，之后所有 UI 均使用 &APP_FONT
+    // 先挂载 SD 并加载外挂字体，之后所有业务 UI 均使用 &APP_FONT
     sdMounted = mountSDCard();
-    if (sdMounted) {
-        if (!SD_MMC.exists(SD_DIR_CACHE)) SD_MMC.mkdir(SD_DIR_CACHE);
-        loadWiFiConfig();
-        loadSettings();   // 内含 TTFont::scanAvailableSizes 与 TTFont::instance().load
-        loadAlarm();
-        scanBookshelf();
-        hasScreenSaver = SD_MMC.exists(SD_FILE_SCREENSAVER);
-    } else {
+    if (!sdMounted) {
+        Serial.println("[SD] FATAL: mount failed, halting in error page (check card / wiring)");
+        g_hardwareHalted = true;
         hasScreenSaver = false;
+        showBootErrorPage("SD mount failed", "Hold BOOT to reboot");
+        g_bootComplete = true;
+        return;
     }
+    if (!SD_MMC.exists(SD_DIR_CACHE)) SD_MMC.mkdir(SD_DIR_CACHE);
+    loadWiFiConfig();
+    if (!loadSettings()) {
+        Serial.println("[SETTINGS] FATAL: settings/font load failed");
+    }
+    if (!loadAlarm()) {
+        Serial.println("[ALARM] FATAL: alarm config load failed");
+    }
+    scanBookshelf();
+    hasScreenSaver = SD_MMC.exists(SD_FILE_SCREENSAVER);
 
     lv_obj_t *scr = lv_scr_act();
     lv_obj_clean(scr);
     lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
     lv_obj_t *label = lv_label_create(scr);
-    lv_obj_set_style_text_font(label, &APP_FONT, 0);
-    lv_label_set_text(label, TTFont::instance().isLoaded() ? "启动中..." : "Booting: install a TTF font");
+    const bool fontReady = TTFont::instance().isLoaded();
+    lv_obj_set_style_text_font(label, fontReady ? &APP_FONT : BOOT_GUIDE_FONT, 0);
+    lv_label_set_text(label, fontReady ? "启动中..." : "Booting: install a TTF font");
     lv_obj_center(label);
     lv_refr_now(NULL);
     lvgl_port_force_full_refresh();
@@ -649,6 +709,15 @@ void setup() {
 }
 
 void loop() {
+    // 致命硬件故障后不再进入任何业务状态机；仅保留 BOOT 长按显式重启脱困
+    if (g_hardwareHalted) {
+        if (btnBoot.longPressPending.exchange(false)) {
+            Serial.println("[HALT] BOOT long press, restarting");
+            esp_restart();
+        }
+        delay(100);
+        return;
+    }
     processKeyEvents();
 
     // 后台章节索引完成 → 自动刷新目录页（后台任务零 LVGL 调用，仅主循环低频轮询）
@@ -887,9 +956,9 @@ static void handlePwrShortPress() {
         }
         break;
     case STATE_LOCKSCREEN:
-        currentState = STATE_MAIN;
         // 恢复供电/CPU、重新初始化 EPD、重挂 SD 并重载字体
-        resumeFromLockScreen();
+        if (!resumeFromLockScreen()) break;
+        currentState = STATE_MAIN;
         createMainPage();
         lv_scr_load(mainPage);
         lv_refr_now(NULL);
@@ -1040,8 +1109,11 @@ static void handlePwrLongPress() {
             createBookshelfPage();
             lv_scr_load(shelfPage);
         } else if (selectIndex == 1) {
-            // 音乐 → 直接进入音乐列表
-            ensureAudioInit();
+            // 音乐 → 音频硬件失败时明确提示，不进入静音界面
+            if (!ensureAudioInit()) {
+                showToast("音频初始化失败", 160, 40);
+                break;
+            }
             currentState = STATE_MUSIC_LIST;
             musicPlayer.scanFolder(SD_DIR_MUSIC);
             loadMusicCache();
@@ -1287,10 +1359,11 @@ static void handlePwrLongPress() {
                 lvgl_port_force_full_refresh();
                 Serial.printf("[BOOK] open flow DONE\n");
             } else {
-                Serial.printf("[BOOK] open FAILED -> back to shelf\n");
+                Serial.printf("[BOOK] FATAL: open FAILED -> back to shelf\n");
                 currentState = STATE_BOOKSHELF;
                 createBookshelfPage();
                 lv_scr_load(shelfPage);
+                showToast("打开失败", 110, 32);
             }
         }
         break;
@@ -1662,7 +1735,7 @@ static void handleBootLongPress() {
 // ============================================================
 
 void processKeyEvents() {
-    if (currentState == STATE_LOADING) return;
+    if (g_hardwareHalted || currentState == STATE_LOADING) return;
 
     // 原子读取并清除事件标志（exchange 保证不丢中断设置的标志）
     bool pwrClick  = btnPwr.clickPending.exchange(false);
@@ -1800,8 +1873,13 @@ void updateMenuSelection() {
 }
 
 void updateBatteryDisplay() {
-    uint8_t percent = get_power_handle()->getBatteryPercent();
+    uint8_t percent;
+    if (!get_power_handle()->getBatteryPercent(percent)) {
+        Serial.println("[PWR] FATAL: battery ADC unavailable");
+        if (batteryLabel) lv_label_set_text(batteryLabel, "\u7535\u91cf: --");
+        return;
+    }
     String text = "电量: ";
     text += String(percent) + "%";
-    lv_label_set_text(batteryLabel, text.c_str());
+    if (batteryLabel) lv_label_set_text(batteryLabel, text.c_str());
 }

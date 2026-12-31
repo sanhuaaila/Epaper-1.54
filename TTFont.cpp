@@ -642,8 +642,8 @@ bool TTFont::rasterize(uint16_t gid, Slot& slot) {
     contourEnds_.clear();
     segs_.clear();
     if (!buildOutline(gid, 0, 0, 0, 65536, 0, 0, 65536)) {
-        lastSlot_ = slot; lastGid_ = gid;
-        return true;
+        Serial.printf("[TTF] outline parse failed gid=%u path=%s\n", (unsigned)gid, path_.c_str());
+        return false;
     }
 
     size_t cStart = 0;
@@ -737,7 +737,7 @@ bool TTFont::lvGetGlyphDsc(const lv_font_t* font, lv_font_glyph_dsc_t* out,
     MetricEntry& m = self->metricCache_[gid & (ADV_CACHE_SIZE - 1)];
     if (m.gid != (uint32_t)gid + 1) {
         Slot tmp;
-        self->rasterize(gid, tmp);
+        if (!self->rasterize(gid, tmp)) return false;
         m.gid  = (uint32_t)gid + 1;
         m.advW = tmp.advW;
         m.boxW = tmp.boxW;
@@ -765,7 +765,7 @@ const uint8_t* TTFont::lvGetGlyphBitmap(const lv_font_t* font, uint32_t letter) 
     }
     Slot& slot = self->slots_[self->slotCursor_];
     self->slotCursor_ = (uint8_t)((self->slotCursor_ + 1) % SLOT_COUNT);
-    self->rasterize(gid, slot);
+    if (!self->rasterize(gid, slot)) return nullptr;
     return slot.data;
 }
 
@@ -813,6 +813,5 @@ bool TTFont::load(uint8_t size) {
 }
 
 const lv_font_t* appFont() {
-    const lv_font_t* f = TTFont::instance().getFont();
-    return f ? f : &lv_font_montserrat_12;
+    return TTFont::instance().getFont();
 }

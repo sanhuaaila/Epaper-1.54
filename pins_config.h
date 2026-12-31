@@ -59,6 +59,12 @@
 #define EPD_BUSY_TIMEOUT_MS     5000            // BUSY 超时（硬件故障保护）
 #define EPD_BUFFER_IN_PSRAM     1               // LVGL 绘制缓冲分配在 PSRAM（EPD 帧缓冲固定内部 DMA 内存）
 
+// 编译期硬件事实：微雪 V1=2MB / V2=8MB OPI PSRAM，所有大缓冲按此编译期决策分配，
+// 不做运行时「PSRAM 失败回退内部堆」的兜底；仅无 PSRAM 的算法验证环境显式覆盖为 0。
+#ifndef BOARD_HAS_PSRAM
+#define BOARD_HAS_PSRAM         1
+#endif
+
 // ============================================================
 // 电源控制引脚与有效电平（0=低有效，1=高有效）
 // ============================================================

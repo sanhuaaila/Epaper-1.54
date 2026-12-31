@@ -31,6 +31,7 @@ public:
         bool     running   = false;
         bool     done      = false;
         bool     converted = false;
+        bool     failed    = false;   // 内存/IO/编码检测失败，未改写原文件
         Encoding encoding  = Encoding::UTF8;
         uint32_t processed = 0;
     };

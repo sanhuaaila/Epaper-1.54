@@ -22,7 +22,10 @@ bool MusicPlayer::init() {
         return false;
     }
     Serial.printf("[MUSIC] init: setting volume to %d\n", (int)volume.load());
-    audio_set_volume(volume.load());
+    if (!audio_set_volume(volume.load())) {
+        Serial.println("[MUSIC] FATAL: set volume failed");
+        return false;
+    }
     Serial.println("[MUSIC] init: done");
     return true;
 }
@@ -179,8 +182,12 @@ bool MusicPlayer::rebuildIndex(const String& dir) {
     return true;
 }
 
-void MusicPlayer::scanFolder(const String& dir) {
-    rebuildIndex(dir);
+bool MusicPlayer::scanFolder(const String& dir) {
+    if (!rebuildIndex(dir)) {
+        Serial.printf("[MUSIC] FATAL: rebuildIndex failed for '%s'\n", dir.c_str());
+        return false;
+    }
+    return true;
 }
 
 // ========== 播放控制 ==========
@@ -458,8 +465,8 @@ bool MusicPlayer::playWAV(File& file) {
         totalBytes = dataSize;
     }
 
-    audio_set_volume(volume.load());
-    if (!audio_play_start(sampleRate, numChannels, bitsPerSample)) {
+    if (!audio_set_volume(volume.load()) ||
+        !audio_play_start(sampleRate, numChannels, bitsPerSample)) {
         Serial.println("[MUSIC] WAV: codec open failed, abort");
         return false;
     }
@@ -489,7 +496,11 @@ bool MusicPlayer::playWAV(File& file) {
             break;
         }
 
-        audio_play_write(buf, bytesRead);
+        if (!audio_play_write(buf, bytesRead)) {
+            Serial.println("[MUSIC] WAV: FATAL I2S write failed");
+            free(buf);
+            return false;
+        }
         totalWritten += bytesRead;
         currentBytes = totalWritten;
         loopCount++;
@@ -531,7 +542,11 @@ bool MusicPlayer::playMP3(File& file) {
     bool headerParsed = false;
     int decodedFrames = 0;
 
-    audio_set_volume(volume.load());
+    if (!audio_set_volume(volume.load())) {
+        Serial.println("[MUSIC] MP3: FATAL set volume failed");
+        cleanup();
+        return false;
+    }
 
     while (!stopRequest) {
         if (paused) {
@@ -592,7 +607,11 @@ bool MusicPlayer::playMP3(File& file) {
         decodedFrames++;
         // 输出 PCM 数据
         size_t pcmBytes = samples * info.channels * sizeof(int16_t);
-        audio_play_write(pcmBuf, pcmBytes);
+        if (!audio_play_write(pcmBuf, pcmBytes)) {
+            Serial.println("[MUSIC] MP3: FATAL I2S write failed");
+            cleanup();
+            return false;
+        }
 
         vTaskDelay(pdMS_TO_TICKS(2));  // 每帧解码后让出 CPU，确保按键响应
 

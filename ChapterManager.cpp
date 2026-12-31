@@ -21,6 +21,13 @@
 
 namespace {
 
+// 编译期内存能力决策：真机固定 PSRAM，失败即明确报错，不做运行时内部堆回退
+#if BOARD_HAS_PSRAM
+constexpr uint32_t BULK_BUF_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#else
+constexpr uint32_t BULK_BUF_CAPS = MALLOC_CAP_8BIT;
+#endif
+
 // ---------- 后台构建器全局状态（单一任务所有权） ----------
 struct BuilderState {
     std::atomic<bool>     running{false};
@@ -492,9 +499,13 @@ void indexBuilderTask(void*) {
 
     CHLOG("build START '%s' size=%lu fp=%08X", bookPath.c_str(), fileSize, fingerprint);
 
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = (uint8_t*)heap_caps_malloc(8192, MALLOC_CAP_8BIT);
-    if (!buf) { g_builder.running = false; vTaskDelete(NULL); return; }
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(8192, BULK_BUF_CAPS);
+    if (!buf) {
+        Serial.printf("[CHIDX] FATAL: cannot allocate 8KB builder buffer\n");
+        g_builder.running = false;
+        vTaskDelete(NULL);
+        return;
+    }
 
     File src = SD_MMC.open(bookPath.c_str(), FILE_READ);
     if (!src) {
@@ -665,22 +676,25 @@ String ChapterManager::indexFilePath(const String& bookPath) {
 }
 
 uint32_t ChapterManager::computeFingerprint(File& f, uint32_t size) {
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_8BIT);
-    uint32_t c1 = 0, c2 = 0;
-    if (buf) {
-        if (f.seek(0)) {
-            size_t n = f.read(buf, (size < 4096) ? size : 4096);
-            c1 = crc32_buf(buf, n);
-        }
-        uint32_t tail = (size > 4096) ? (size - 4096) : 0;
-        if (f.seek(tail)) {
-            size_t n = f.read(buf, size - tail);
-            c2 = crc32_buf(buf, n);
-        }
-        heap_caps_free(buf);
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, BULK_BUF_CAPS);
+    if (!buf) {
+        Serial.printf("[CHIDX] FATAL: cannot allocate 4KB fingerprint buffer\n");
+        return 0;
     }
+    size_t headWant = (size < 4096) ? size : 4096;
+    uint32_t tail = (size > 4096) ? (size - 4096) : 0;
+    size_t tailWant = size - tail;
+    uint32_t c1 = 0, c2 = 0;
+    bool ok = f.seek(0) && f.read(buf, headWant) == headWant;
+    if (ok) c1 = crc32_buf(buf, headWant);
+    if (ok) ok = f.seek(tail) && f.read(buf, tailWant) == tailWant;
+    if (ok) c2 = crc32_buf(buf, tailWant);
+    heap_caps_free(buf);
     f.seek(0);
+    if (!ok) {
+        Serial.printf("[CHIDX] FATAL: fingerprint read failed size=%lu\n", (unsigned long)size);
+        return 0;
+    }
     return size ^ c1 ^ c2;
 }
 
@@ -719,9 +733,13 @@ void ChapterManager::cancelBackgroundIndex() {
     if (!g_builder.running.load()) return;
     g_builder.cancel.store(true);
     // 后台任务在每 8KB / 采样循环内检查 cancel，正常数十毫秒内退出；
-    // 这里留足 5s 给 SD 阻塞抖动，避免卸载 FATFS 时任务仍在读写
+    // 5s 内未退出说明 SD 总线卡死，此时绝不能卸载 FATFS（会损坏内存卡），显式重启
     for (int waited = 0; g_builder.running.load() && waited < 5000; waited += 5) {
         vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (g_builder.running.load()) {
+        Serial.printf("[CHIDX] FATAL: builder did not exit within 5s, restarting to protect SD\n");
+        esp_restart();
     }
 }
 
@@ -756,6 +774,10 @@ void ChapterManager::attachOrStartIndex() {
     String dir = deriveCachePath(filePath_);
     if (!SD_MMC.exists(dir)) SD_MMC.mkdir(dir);
     fingerprint_ = computeFingerprint(*file_, fileSize_);
+    if (fingerprint_ == 0) {
+        Serial.printf("[CHIDX] FATAL: fingerprint unavailable for '%s'\n", filePath_.c_str());
+        return;
+    }
 
     if (tryLoadIndex()) return;
 

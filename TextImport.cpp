@@ -21,6 +21,13 @@
 
 namespace {
 
+// 编译期内存能力决策：真机固定 PSRAM，失败即明确报错，不做运行时内部堆回退
+#if BOARD_HAS_PSRAM
+constexpr uint32_t BULK_BUF_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#else
+constexpr uint32_t BULK_BUF_CAPS = MALLOC_CAP_8BIT;
+#endif
+
 constexpr size_t   SAMPLE_LIMIT = 64 * 1024;   // 编码采样上限（O(1)）
 constexpr size_t   READ_CHUNK   = 8 * 1024;
 constexpr size_t   WRITE_FLUSH  = 8 * 1024;
@@ -30,6 +37,7 @@ struct ImportState {
     std::atomic<bool> cancel{false};
     std::atomic<bool> done{false};
     std::atomic<bool> converted{false};
+    std::atomic<bool> failed{false};
     std::atomic<TextImport::Encoding> encoding{TextImport::Encoding::UTF8};
     std::atomic<uint32_t> processed{0};
     String path;
@@ -118,9 +126,12 @@ void importTask(void* arg) {
     File in = SD_MMC.open(path.c_str(), FILE_READ);
     File out = SD_MMC.open(tmpPath.c_str(), FILE_WRITE);
     if (!in || !out) {
+        Serial.printf("[IMPORT] FATAL: open failed in=%d out=%d path=%s\n",
+                      (int)(bool)in, (int)(bool)out, path.c_str());
         if (in) in.close();
-            if (out) out.close();
+        if (out) out.close();
         SD_MMC.remove(tmpPath.c_str());
+        g_imp.failed.store(true);
         g_imp.done.store(true);
         g_imp.running.store(false);
         g_imp.handle = nullptr;
@@ -128,15 +139,16 @@ void importTask(void* arg) {
         return;
     }
 
-    uint8_t* rbuf = (uint8_t*)heap_caps_malloc(READ_CHUNK + 8, MALLOC_CAP_SPIRAM);
-    if (!rbuf) rbuf = (uint8_t*)heap_caps_malloc(READ_CHUNK + 8, MALLOC_CAP_8BIT);
-    uint8_t* wbuf = (uint8_t*)heap_caps_malloc(WRITE_FLUSH + 16, MALLOC_CAP_SPIRAM);
-    if (!wbuf) wbuf = (uint8_t*)heap_caps_malloc(WRITE_FLUSH + 16, MALLOC_CAP_8BIT);
+    uint8_t* rbuf = (uint8_t*)heap_caps_malloc(READ_CHUNK + 8, BULK_BUF_CAPS);
+    uint8_t* wbuf = (uint8_t*)heap_caps_malloc(WRITE_FLUSH + 16, BULK_BUF_CAPS);
     if (!rbuf || !wbuf) {
+        Serial.printf("[IMPORT] FATAL: buffer alloc failed rbuf=%p wbuf=%p\n",
+                      (void*)rbuf, (void*)wbuf);
         if (rbuf) heap_caps_free(rbuf);
         if (wbuf) heap_caps_free(wbuf);
         in.close(); out.close();
         SD_MMC.remove(tmpPath.c_str());
+        g_imp.failed.store(true);
         g_imp.done.store(true);
         g_imp.running.store(false);
         g_imp.handle = nullptr;
@@ -278,7 +290,12 @@ void importTask(void* arg) {
 
     if (aborted || writeFailed || g_imp.cancel.load()) {
         SD_MMC.remove(tmpPath.c_str());
-        IMPLOG("aborted/failed, 保留原文件");
+        if (writeFailed) {
+            Serial.printf("[IMPORT] FATAL: SD write failed, original kept: %s\n", path.c_str());
+            g_imp.failed.store(true);
+        } else {
+            IMPLOG("aborted/cancelled, 保留原文件");
+        }
     } else {
         // 原子替换：备份原文件 → 新文件就位 → 删除备份；失败时回滚
         bool ok = SD_MMC.rename(path.c_str(), bakPath.c_str());
@@ -293,7 +310,8 @@ void importTask(void* arg) {
             IMPLOG("转换完成: %lu 字节 -> UTF-8, 已原子替换", (unsigned long)total);
         } else {
             SD_MMC.remove(tmpPath.c_str());
-            IMPLOG("替换失败，保留原文件");
+            Serial.printf("[IMPORT] FATAL: atomic replace failed, original kept: %s\n", path.c_str());
+            g_imp.failed.store(true);
         }
     }
 
@@ -308,20 +326,23 @@ void importTask(void* arg) {
 TextImport::Encoding TextImport::detect(const String& path) {
     File f = SD_MMC.open(path.c_str(), FILE_READ);
     if (!f) return Encoding::UNKNOWN;
-    // 采样缓冲 64KB 不能放在主循环 8KB 栈上（会静默踩坏堆内存）；优先 PSRAM，其次内部堆
+    // 采样缓冲 64KB 固定从 PSRAM 分配，失败即报 UNKNOWN，绝不猜测编码
     struct SampleBuffer {
         uint8_t* data = nullptr;
-        SampleBuffer() {
-            data = (uint8_t*)heap_caps_malloc(SAMPLE_LIMIT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!data) data = (uint8_t*)heap_caps_malloc(SAMPLE_LIMIT, MALLOC_CAP_8BIT);
-        }
+        SampleBuffer() { data = (uint8_t*)heap_caps_malloc(SAMPLE_LIMIT, BULK_BUF_CAPS); }
         ~SampleBuffer() { if (data) heap_caps_free(data); }
     } sb;
-    if (!sb.data) return Encoding::UTF8;   // 无法采样时按原样 UTF-8 处理，绝不改写原文件
+    if (!sb.data) {
+        Serial.printf("[IMPORT] FATAL: cannot allocate 64KB sample buffer, detect aborted\n");
+        return Encoding::UNKNOWN;
+    }
     uint8_t* buf = sb.data;
     size_t n = f.read(buf, SAMPLE_LIMIT);
     f.close();
-    if (n == 0) return Encoding::UTF8;
+    if (n == 0) {
+        Serial.printf("[IMPORT] FATAL: sample read failed: %s\n", path.c_str());
+        return Encoding::UNKNOWN;
+    }
 
     // Pass 1: BOM（100% 确定）
     if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) return Encoding::UTF8_BOM;
@@ -475,20 +496,34 @@ void TextImport::startImport(const String& path) {
     // 单任务所有权：等待上一次任务自然退出
     for (int i = 0; i < 1000 && g_imp.running.load(); i++) vTaskDelay(pdMS_TO_TICKS(5));
     if (g_imp.running.load()) {
-        // 旧任务仍未退出（SD 阻塞等异常）：不再创建第二个任务覆盖共享状态
+        // 旧任务仍未退出（SD 阻塞等异常）：绝不再创建第二个任务覆盖共享状态
+        Serial.printf("[IMPORT] FATAL: previous task stuck, import skipped: %s\n", path.c_str());
+        g_imp.failed.store(true);
+        g_imp.done.store(true);
+        return;
+    }
+    Encoding enc = detect(path);
+    if (enc == Encoding::UNKNOWN) {
+        Serial.printf("[IMPORT] FATAL: encoding detection unavailable, original kept: %s\n", path.c_str());
+        g_imp.failed.store(true);
+        g_imp.done.store(true);
+        g_imp.converted.store(false);
         return;
     }
     g_imp.cancel.store(false);
     g_imp.done.store(false);
     g_imp.converted.store(false);
+    g_imp.failed.store(false);
     g_imp.processed.store(0);
     g_imp.path = path;
-    g_imp.encoding.store(detect(path));
+    g_imp.encoding.store(enc);
 
     g_imp.running.store(true);
     BaseType_t rc = xTaskCreatePinnedToCore(importTask, "txt_import", 6144, nullptr, 1, &g_imp.handle, 0);
     if (rc != pdPASS) {
+        Serial.printf("[IMPORT] FATAL: task create failed: %s\n", path.c_str());
         g_imp.running.store(false);
+        g_imp.failed.store(true);
         g_imp.done.store(true);
     }
 }
@@ -496,8 +531,13 @@ void TextImport::startImport(const String& path) {
 void TextImport::cancelImport() {
     if (!g_imp.running.load()) return;
     g_imp.cancel.store(true);
+    // 5s 内未退出说明 SD 总线卡死，重启以避免卸载 FATFS 时后台任务仍在写卡
     for (int i = 0; i < 1000 && g_imp.running.load(); i++) vTaskDelay(pdMS_TO_TICKS(5));
-    if (!g_imp.running.load()) g_imp.cancel.store(false);
+    if (g_imp.running.load()) {
+        Serial.printf("[IMPORT] FATAL: import task did not exit within 5s, restarting to protect SD\n");
+        esp_restart();
+    }
+    g_imp.cancel.store(false);
 }
 
 bool TextImport::isRunning() {
@@ -514,6 +554,7 @@ TextImport::Status TextImport::getStatus() {
     s.running   = g_imp.running.load();
     s.done      = g_imp.done.load();
     s.converted = g_imp.converted.load();
+    s.failed    = g_imp.failed.load();
     s.encoding  = g_imp.encoding.load();
     s.processed = g_imp.processed.load();
     return s;

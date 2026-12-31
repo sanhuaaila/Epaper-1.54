@@ -78,7 +78,7 @@ void lvgl_port_init(void) {
 
     size_t buf_size = EPD_WIDTH * EPD_HEIGHT * sizeof(lv_color_t);
     buf1 = (lv_color_t *)heap_caps_malloc(buf_size,
-#if EPD_BUFFER_IN_PSRAM
+#if BOARD_HAS_PSRAM && EPD_BUFFER_IN_PSRAM
                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
 #else
                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT

@@ -430,6 +430,7 @@ void createBookmarkPage() {
     }
     for (size_t i = 0; i < bookmarkList.size(); i++) {
         String preview;
+        bool previewFailed = false;
         if (bf) {
             // seek 失败时不能 continue 跳过 push_back，否则 bookmarkItemLabels
             // 比 bookmarkList 短，后续 selectedBookmarkIndex 索引会越界崩溃
@@ -446,15 +447,24 @@ void createBookmarkPage() {
                     while (preview.indexOf("  ") >= 0) preview.replace("  ", " ");
                     preview.trim();
                     preview = utf8TruncateByChars(preview, 8, false);
+                } else {
+                    previewFailed = true;
                 }
+            } else {
+                previewFailed = true;
             }
-            // seek 失败或 read 失败时 preview 为空，但仍创建 label 保持索引一致
+        }
+        if (previewFailed) {
+            Serial.printf("[BOOKMARK] FATAL: preview read failed at offset %lu\n",
+                          (unsigned long)bookmarkList[i]);
         }
 
         lv_obj_t *item = lv_label_create(bookmarkPage);
         lv_obj_set_style_text_font(item, &APP_FONT, 0);
         lv_obj_set_style_text_color(item, lv_color_black(), 0);
-        if (preview.length() > 0) {
+        if (previewFailed) {
+            lv_label_set_text_fmt(item, "%d (预览读取失败)", i + 1);
+        } else if (preview.length() > 0) {
             lv_label_set_text_fmt(item, "%d %s", i + 1, preview.c_str());
         } else {
             lv_label_set_text_fmt(item, "%d", i + 1);
@@ -872,37 +882,49 @@ bool loadAlarm() {
     alarmHour = 7;
     alarmMinute = 0;
 
-    if (sdMounted && SD_MMC.exists(ALARM_PATH)) {
-        File f = SD_MMC.open(ALARM_PATH, FILE_READ);
-        if (f) {
-            JsonDocument doc;
-            DeserializationError err = deserializeJson(doc, f);
-            f.close();
-            if (!err) {
-                alarmEnabled = doc["enabled"] | false;
-                alarmHour = doc["hour"] | 7;
-                alarmMinute = doc["minute"] | 0;
-                if (alarmHour < 0 || alarmHour > 23) alarmHour = 7;
-                if (alarmMinute < 0 || alarmMinute > 59) alarmMinute = 0;
-            }
-        }
+    if (!sdMounted || !SD_MMC.exists(ALARM_PATH)) {
+        Serial.println("[ALARM] No config file, using defaults");
+        return true;
+    }
+    File f = SD_MMC.open(ALARM_PATH, FILE_READ);
+    if (!f) {
+        Serial.println("[ALARM] FATAL: cannot open alarm config");
+        return false;
+    }
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) {
+        Serial.printf("[ALARM] FATAL: config parse failed (%s)\n", err.c_str());
+        return false;
+    }
+    alarmEnabled = doc["enabled"] | false;
+    alarmHour = doc["hour"] | 7;
+    alarmMinute = doc["minute"] | 0;
+    if (alarmHour < 0 || alarmHour > 23 || alarmMinute < 0 || alarmMinute > 59) {
+        Serial.printf("[ALARM] FATAL: invalid time %02d:%02d\n", alarmHour, alarmMinute);
+        alarmHour = 7;
+        alarmMinute = 0;
+        return false;
     }
     Serial.printf("[ALARM] Loaded: enabled=%d, %02d:%02d\n", alarmEnabled, alarmHour, alarmMinute);
     return true;
 }
 
-void saveAlarm() {
-    if (!sdMounted) return;
-    if (SD_MMC.exists(ALARM_PATH)) SD_MMC.remove(ALARM_PATH);
-    File f = SD_MMC.open(ALARM_PATH, FILE_WRITE);
-    if (!f) return;
+bool saveAlarm() {
+    if (!sdMounted) { Serial.println("[ALARM] FATAL: SD not mounted"); return false; }
     JsonDocument doc;
     doc["enabled"] = alarmEnabled;
     doc["hour"] = alarmHour;
     doc["minute"] = alarmMinute;
-    serializeJson(doc, f);
-    f.close();
+    String json;
+    serializeJson(doc, json);
+    if (!atomicWriteText(ALARM_PATH, json)) {
+        Serial.printf("[ALARM] FATAL: write failed %s\n", ALARM_PATH);
+        return false;
+    }
     Serial.printf("[ALARM] Saved: enabled=%d, %02d:%02d\n", alarmEnabled, alarmHour, alarmMinute);
+    return true;
 }
 
 bool loadSettings() {
@@ -912,15 +934,22 @@ bool loadSettings() {
     settingsLayoutOptimize = true;
     settingsFontPath = "";
 
+    bool ok = true;
     if (sdMounted) {
         TTFont::scanFonts(availableFonts);
         if (SD_MMC.exists(SETTINGS_PATH)) {
             File f = SD_MMC.open(SETTINGS_PATH, FILE_READ);
-            if (f) {
+            if (!f) {
+                Serial.println("[SETTINGS] FATAL: cannot open settings");
+                ok = false;
+            } else {
                 JsonDocument doc;
                 DeserializationError err = deserializeJson(doc, f);
                 f.close();
-                if (!err) {
+                if (err) {
+                    Serial.printf("[SETTINGS] FATAL: parse failed (%s)\n", err.c_str());
+                    ok = false;
+                } else {
                     int sIdx = doc["shutdown_idx"] | 4;
                     int lIdx = doc["lock_idx"] | 2;
                     if (sIdx >= 0 && sIdx < SHUTDOWN_OPTION_COUNT) settingsShutdownOptionIdx = sIdx;
@@ -930,30 +959,38 @@ bool loadSettings() {
                     settingsLayoutOptimize = doc["layout_opt"] | true;
                     const char* fp = doc["font_path"] | "";
                     if (fp[0] && TTFont::isValidFontFile(fp)) settingsFontPath = fp;
+                    else if (fp[0]) {
+                        Serial.printf("[SETTINGS] FATAL: configured font invalid: %s\n", fp);
+                        ok = false;
+                    }
                 }
             }
         }
+        // 无配置字体路径时选择 SD 卡上的默认字体；配置路径加载失败不回退，直接暴露故障
         if (settingsFontPath.isEmpty()) settingsFontPath = TTFont::defaultFontPath();
         if (!settingsFontPath.isEmpty()) {
             if (!TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize)) {
-                settingsFontPath = TTFont::defaultFontPath();
-                if (!settingsFontPath.isEmpty()) {
-                    TTFont::instance().load(settingsFontPath.c_str(), settingsFontSize);
-                }
+                Serial.printf("[SETTINGS] FATAL: font load failed: %s\n", settingsFontPath.c_str());
+                ok = false;
             }
+        } else {
+            Serial.println("[SETTINGS] FATAL: no valid TTF font on SD card");
+            ok = false;
         }
+    } else {
+        ok = false;
     }
 
     settingsAutoShutdownMs = SHUTDOWN_OPTIONS[settingsShutdownOptionIdx];
     settingsAutoLockMs = LOCK_OPTIONS[settingsLockOptionIdx];
-    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms, font=%s %dpx, layout=%d\n",
+    Serial.printf("[SETTINGS] Loaded: shutdown=%lu ms, lock=%lu ms, font=%s %dpx, layout=%d ok=%d\n",
                   settingsAutoShutdownMs, settingsAutoLockMs,
-                  settingsFontPath.c_str(), settingsFontSize, (int)settingsLayoutOptimize);
-    return true;
+                  settingsFontPath.c_str(), settingsFontSize, (int)settingsLayoutOptimize, (int)ok);
+    return ok;
 }
 
-void saveSettings() {
-    if (!sdMounted) return;
+bool saveSettings() {
+    if (!sdMounted) { Serial.println("[SETTINGS] FATAL: SD not mounted"); return false; }
     JsonDocument doc;
     doc["shutdown_idx"] = settingsShutdownOptionIdx;
     doc["lock_idx"] = settingsLockOptionIdx;
@@ -962,10 +999,14 @@ void saveSettings() {
     doc["layout_opt"] = settingsLayoutOptimize;
     String json;
     serializeJson(doc, json);
-    atomicWriteText(SETTINGS_PATH, json);
+    if (!atomicWriteText(SETTINGS_PATH, json)) {
+        Serial.printf("[SETTINGS] FATAL: write failed %s\n", SETTINGS_PATH);
+        return false;
+    }
     Serial.printf("[SETTINGS] Saved: shutdown=%d, lock=%d, font=%s %d, layout=%d\n",
                   settingsShutdownOptionIdx, settingsLockOptionIdx, settingsFontPath.c_str(),
                   settingsFontSize, (int)settingsLayoutOptimize);
+    return true;
 }
 
 // 递归刷新页面上所有对象的字体指针（字体/字号切换后旧 lv_font_t 已释放）
@@ -988,11 +1029,15 @@ static void refreshAllFontsAndRelayout() {
 
     if (reader.isOpen()) {
         uint32_t off = reader.getCurrentOffset();
-        reader.open(currentBookPath, &APP_FONT,
+        bool reopened = reader.open(currentBookPath, &APP_FONT,
                     SCREEN_WIDTH, SCREEN_HEIGHT, LEFT_MARGIN, RIGHT_MARGIN, TOP_MARGIN, BOTTOM_MARGIN);
-        reader.jumpToOffset(off);
-        createReaderPage();
-        displayCurrentPage();
+        if (!reopened || !reader.jumpToOffset(off)) {
+            Serial.printf("[FONT] FATAL: reader relayout failed path=%s offset=%lu\n",
+                          currentBookPath.c_str(), (unsigned long)off);
+        } else {
+            createReaderPage();
+            displayCurrentPage();
+        }
     }
     createSettingsPage();
     updateSettingsHighlight();
@@ -1662,25 +1707,23 @@ bool loadWiFiConfig() {
     return true;
 }
 
-void saveWiFiConfig(const String& ssid, const String& password, int fail) {
+bool saveWiFiConfig(const String& ssid, const String& password, int fail) {
     if (!sdMounted) {
-        Serial.println("[WIFI] saveWiFiConfig: SD not mounted, skipped");
-        return;
-    }
-    // 先删除旧文件，避免 ESP32 Arduino core 2.x 的 O_APPEND 追加问题
-    if (SD_MMC.exists(WIFI_CONFIG_PATH)) SD_MMC.remove(WIFI_CONFIG_PATH);
-    File f = SD_MMC.open(WIFI_CONFIG_PATH, FILE_WRITE);
-    if (!f) {
-        Serial.println("[WIFI] saveWiFiConfig: open file failed");
-        return;
+        Serial.println("[WIFI] FATAL: saveWiFiConfig SD not mounted");
+        return false;
     }
     JsonDocument doc;
     doc["ssid"] = ssid;
     doc["password"] = password;
     doc["fail"] = fail;
-    serializeJson(doc, f);
-    f.close();
+    String json;
+    serializeJson(doc, json);
+    if (!atomicWriteText(WIFI_CONFIG_PATH, json)) {
+        Serial.println("[WIFI] FATAL: saveWiFiConfig write failed");
+        return false;
+    }
     Serial.printf("[WIFI] Config saved: ssid='%s' fail=%d\n", ssid.c_str(), fail);
+    return true;
 }
 
 void clearWiFiConfig() {
@@ -1745,8 +1788,13 @@ void createProvisioningPage() {
     lv_obj_set_style_bg_color(provisioningPage, lv_color_white(), 0);
     lv_obj_set_style_pad_all(provisioningPage, PAGE_PAD, 0);
 
+    // 引导期 TTF 可能尚未加载，布局行高只能来自引导字体，绝不解引用 APP_FONT
+    const int guideLH = BOOT_GUIDE_FONT->line_height;
+    const int guideSepY = TITLE_Y + guideLH;
+    const int guideTop = guideSepY + SEPARATOR_H + PAGE_PAD;
+
     lv_obj_t *title = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(title, &APP_FONT, 0);
+    lv_obj_set_style_text_font(title, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "WiFi Setup");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
@@ -1755,34 +1803,34 @@ void createProvisioningPage() {
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
     lv_obj_set_style_bg_color(sep, lv_color_black(), 0);
     lv_obj_set_style_border_width(sep, 0, 0);
-    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
+    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, guideSepY);
 
     lv_obj_t *line1 = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(line1, &APP_FONT, 0);
+    lv_obj_set_style_text_font(line1, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(line1, lv_color_black(), 0);
     lv_label_set_text_fmt(line1, "AP: %s", WIFI_AP_SSID);
-    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y);
+    lv_obj_align(line1, LV_ALIGN_TOP_MID, 0, guideTop);
 
     lv_obj_t *line2 = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(line2, &APP_FONT, 0);
+    lv_obj_set_style_text_font(line2, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(line2, lv_color_black(), 0);
     lv_label_set_text(line2, "No password");
-    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + LIST_LINE_H);
+    lv_obj_align(line2, LV_ALIGN_TOP_MID, 0, guideTop + guideLH);
 
     lv_obj_t *line3 = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(line3, &APP_FONT, 0);
+    lv_obj_set_style_text_font(line3, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(line3, lv_color_black(), 0);
     lv_label_set_text(line3, "Join AP, then open:");
-    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 2 * LIST_LINE_H);
+    lv_obj_align(line3, LV_ALIGN_TOP_MID, 0, guideTop + 2 * guideLH);
 
     lv_obj_t *ipLine = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(ipLine, &APP_FONT, 0);
+    lv_obj_set_style_text_font(ipLine, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(ipLine, lv_color_black(), 0);
     lv_label_set_text_fmt(ipLine, "http://%s", WIFI_AP_IP);
-    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 3 * LIST_LINE_H);
+    lv_obj_align(ipLine, LV_ALIGN_TOP_MID, 0, guideTop + 3 * guideLH);
 
     lv_obj_t *hint = lv_label_create(provisioningPage);
-    lv_obj_set_style_text_font(hint, &APP_FONT, 0);
+    lv_obj_set_style_text_font(hint, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "Hold BOOT to exit");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
@@ -1800,8 +1848,13 @@ void createFontSetupPage() {
     lv_obj_set_style_bg_color(transferPage, lv_color_white(), 0);
     lv_obj_set_style_pad_all(transferPage, PAGE_PAD, 0);
 
+    // 本页出现在首次 TTF 上传之前，布局与字体均显式使用引导字体
+    const int guideLH = BOOT_GUIDE_FONT->line_height;
+    const int guideSepY = TITLE_Y + guideLH;
+    const int guideTop = guideSepY + SEPARATOR_H + PAGE_PAD;
+
     lv_obj_t *title = lv_label_create(transferPage);
-    lv_obj_set_style_text_font(title, &APP_FONT, 0);
+    lv_obj_set_style_text_font(title, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(title, lv_color_black(), 0);
     lv_label_set_text(title, "Step 2: Font");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, TITLE_Y);
@@ -1810,7 +1863,7 @@ void createFontSetupPage() {
     lv_obj_set_size(sep, SEPARATOR_W, SEPARATOR_H);
     lv_obj_set_style_bg_color(sep, lv_color_black(), 0);
     lv_obj_set_style_border_width(sep, 0, 0);
-    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, SEPARATOR_Y);
+    lv_obj_align(sep, LV_ALIGN_TOP_MID, 0, guideSepY);
 
     const char* lines[] = {
         "Upload a .ttf font",
@@ -1818,21 +1871,21 @@ void createFontSetupPage() {
     };
     for (int i = 0; i < 2; i++) {
         lv_obj_t *lbl = lv_label_create(transferPage);
-        lv_obj_set_style_text_font(lbl, &APP_FONT, 0);
+        lv_obj_set_style_text_font(lbl, BOOT_GUIDE_FONT, 0);
         lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
         lv_label_set_text(lbl, lines[i]);
-        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + i * LIST_LINE_H);
+        lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, guideTop + i * guideLH);
     }
 
     transferIPLabel = lv_label_create(transferPage);
-    lv_obj_set_style_text_font(transferIPLabel, &APP_FONT, 0);
+    lv_obj_set_style_text_font(transferIPLabel, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(transferIPLabel, lv_color_black(), 0);
     String url = "http://" + wifiAPIP;
     lv_label_set_text(transferIPLabel, url.c_str());
-    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, LIST_TOP_Y + 2 * LIST_LINE_H);
+    lv_obj_align(transferIPLabel, LV_ALIGN_TOP_MID, 0, guideTop + 2 * guideLH);
 
     lv_obj_t *hint = lv_label_create(transferPage);
-    lv_obj_set_style_text_font(hint, &APP_FONT, 0);
+    lv_obj_set_style_text_font(hint, BOOT_GUIDE_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_black(), 0);
     lv_label_set_text(hint, "Hold BOOT to exit");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -FOOTER_MARGIN);
@@ -2450,8 +2503,16 @@ static void uploadComplete(const String& rawFilename) {
             if (uploadBytesReceived == expected) {
                 if (SD_MMC.exists(SD_FILE_SCREENSAVER)) SD_MMC.remove(SD_FILE_SCREENSAVER);
                 hasScreenSaver = SD_MMC.rename(tmpPath.c_str(), SD_FILE_SCREENSAVER);
+                if (!hasScreenSaver) {
+                    uploadWriteFailed = true;
+                    uploadErrorText = "Screensaver replace failed";
+                }
             } else {
                 hasScreenSaver = false;
+                uploadWriteFailed = true;
+                uploadErrorText = "Screensaver frame size mismatch";
+                Serial.printf("[UPLOAD] FATAL: screensaver size %u != %u\n",
+                              (unsigned)uploadBytesReceived, (unsigned)expected);
             }
             if (!hasScreenSaver && !tmpPath.isEmpty()) SD_MMC.remove(tmpPath.c_str());
         } else if (endLower.endsWith(".wav") || endLower.endsWith(".mp3")) {
@@ -2815,20 +2876,31 @@ static String formatTime(uint32_t seconds) {
 
 // ========== 缓存文件读写 ==========
 // 缓存结构: [4字节currentIndex][1字节volume][1字节playMode][4字节保留]
-void saveMusicCache() {
-    if (!sdMounted) return;
+bool saveMusicCache() {
+    if (!sdMounted) { Serial.println("[MUSIC] FATAL: SD not mounted"); return false; }
     if (!SD_MMC.exists(SD_DIR_MUSIC)) SD_MMC.mkdir(SD_DIR_MUSIC);
-    File f = SD_MMC.open(MUSIC_CACHE_PATH, FILE_WRITE);
-    if (!f) return;
+    String tmp = String(MUSIC_CACHE_PATH) + ".tmp";
+    File f = SD_MMC.open(tmp.c_str(), FILE_WRITE);
+    if (!f) { Serial.println("[MUSIC] FATAL: cache open failed"); return false; }
     int32_t idx = musicPlayer.getCurrentIndex();
     uint8_t vol = musicPlayer.getVolume();
     uint8_t mode = (uint8_t)musicPlayer.getPlayMode();
-    f.write((uint8_t*)&idx, 4);
-    f.write(&vol, 1);
-    f.write(&mode, 1);
-    uint8_t reserved[4] = {0};
-    f.write(reserved, 4);
+    uint8_t rec[10];
+    memcpy(rec, &idx, 4);
+    rec[4] = vol;
+    rec[5] = mode;
+    memset(rec + 6, 0, 4);
+    bool ok = f.write(rec, sizeof(rec)) == sizeof(rec);
+    f.flush();
     f.close();
+    if (!ok) { SD_MMC.remove(tmp.c_str()); Serial.println("[MUSIC] FATAL: cache write failed"); return false; }
+    if (SD_MMC.exists(MUSIC_CACHE_PATH)) SD_MMC.remove(MUSIC_CACHE_PATH);
+    if (!SD_MMC.rename(tmp.c_str(), MUSIC_CACHE_PATH)) {
+        SD_MMC.remove(tmp.c_str());
+        Serial.println("[MUSIC] FATAL: cache rename failed");
+        return false;
+    }
+    return true;
 }
 
 void loadMusicCache() {

@@ -27,7 +27,7 @@ public:
     ~MusicPlayer();
 
     bool init();
-    void scanFolder(const String& dir);  // 扫描并重建索引文件
+    bool scanFolder(const String& dir);  // 扫描并重建索引文件，返回 false 表示索引写入失败
     bool play(int index);
     bool playFile(const String& path, bool isMp3);  // 播放指定路径文件（绕过索引，用于闹钟等独立音频）
     void pause();
