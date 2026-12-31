@@ -28,7 +28,9 @@
  *====================*/
 
 /*Color depth: 1 (1 byte per pixel), 8 (RGB332), 16 (RGB565), 32 (ARGB8888)*/
-#define LV_COLOR_DEPTH 1
+/*与微雪 ESP32-S3-ePaper-1.54 官方 LVGL V8 例程及宿主回归测试保持一致：
+ *LVGL 内部以 RGB565 渲染，flush 时按官方方式转换为 1bpp 面板帧缓冲。*/
+#define LV_COLOR_DEPTH 16
 
 /*Swap the 2 bytes of RGB565 color. Useful if the display has an 8-bit interface (e.g. SPI)*/
 #define LV_COLOR_16_SWAP 0

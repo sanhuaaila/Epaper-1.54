@@ -1,7 +1,9 @@
 /* lvgl_port.cpp
  *
- * 遵循官方示例程序 (ESP32-S3-ePaper-1.54) 的刷新策略：
+ * 与微雪官方示例程序 (ESP32-S3-ePaper-1.54 09_LVGL_V8_Test) 保持一致的刷新策略：
  *   EPD_Init() → EPD_Clear() → EPD_DisplayPartBaseImage() → EPD_Init_Partial()
+ *   LVGL 内部 LV_COLOR_DEPTH=16（RGB565），flush 时转换为 1bpp 面板帧缓冲：
+ *   RGB565 < 0x7FFF 判黑，否则为白；位序 MSB first，与 EPD_DrawColorPixel 一致。
  *   disp_drv.full_refresh = 1，每次 flush 传全屏，立即局部刷新（0xCF）
  *   页面切换后由 lvgl_port_force_full_refresh() 同步 Base Image（0x26）
  */
@@ -19,22 +21,26 @@ static lv_disp_draw_buf_t disp_buf;
 static lv_color_t *buf1 = nullptr;
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map) {
-    (void)area;
     uint8_t *buf = driver->getBuffer();
     const int BPR = (EPD_WIDTH * EPD_BPP + 7) / 8;
     memset(buf, 0xFF, driver->getBufferLen());
 
-    lv_color_t *pixel = color_map;
-    for (int y = 0; y < EPD_HEIGHT; y++) {
-        for (int xByte = 0; xByte < BPR; xByte++) {
-            uint8_t byteVal = 0xFF;
-            for (int bit = 0; bit < 8; bit++) {
-                int x = xByte * 8 + bit;
-                if (x >= EPD_WIDTH) break;
-                if (pixel->full == 0) byteVal &= ~(1 << (7 - bit));
-                pixel++;
+    int x1 = area->x1, x2 = area->x2, y1 = area->y1, y2 = area->y2;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 >= EPD_WIDTH) x2 = EPD_WIDTH - 1;
+    if (y2 >= EPD_HEIGHT) y2 = EPD_HEIGHT - 1;
+
+    // LV_COLOR_DEPTH=16：RGB565 白色 0xFFFF，黑色 0x0000（阈值同官方 0x7FFF）
+    const uint16_t *pixel = (const uint16_t *)color_map;
+    const int stride = area->x2 - area->x1 + 1;
+    for (int y = y1; y <= y2; y++) {
+        const uint16_t *row = pixel + (y - area->y1) * stride + (x1 - area->x1);
+        for (int x = x1; x <= x2; x++) {
+            if (*row < 0x7FFF) {
+                buf[y * BPR + (x >> 3)] &= (uint8_t)~(1u << (7 - (x & 7)));
             }
-            buf[y * BPR + xByte] = byteVal;
+            row++;
         }
     }
 
@@ -71,12 +77,16 @@ void lvgl_port_init(void) {
     lv_init();
 
     size_t buf_size = EPD_WIDTH * EPD_HEIGHT * sizeof(lv_color_t);
+    buf1 = (lv_color_t *)heap_caps_malloc(buf_size,
 #if EPD_BUFFER_IN_PSRAM
-    const uint32_t buf_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
 #else
-    const uint32_t buf_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
 #endif
-    buf1 = (lv_color_t *)heap_caps_malloc(buf_size, buf_caps);
+                                          );
+#if EPD_BUFFER_IN_PSRAM
+    if (!buf1) buf1 = (lv_color_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#endif
     if (!buf1) {
         Serial.println("[FATAL] Cannot allocate LVGL display buffer, restarting");
         delay(2000);

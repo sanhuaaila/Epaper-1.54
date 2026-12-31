@@ -31,8 +31,8 @@
 
 | 项目 | 规格 |
 |------|------|
-| MCU | ESP32-S3 (240MHz, 16MB Flash, OPI PSRAM) |
-| 屏幕 | 墨水屏 (SPI, SSD1680/SSD1681 系列驱动, 200×200, 1bpp) |
+| MCU | 微雪 ESP32-S3-ePaper-1.54（V1: ESP32-S3FH4R2 4MB Flash + 2MB PSRAM；V2: ESP32-S3-PICO-1-N8R8 8MB Flash + 8MB PSRAM，240MHz，OPI PSRAM） |
+| 屏幕 | 1.54″ 黑白墨水屏 GDEY0154D67（SPI, SSD1680/SSD1681 系列驱动, 200×200, 1bpp, 全刷 2s / 局刷 0.3s） |
 | 存储 | SD 卡 (SDMMC 1-bit 模式, 20MHz) |
 | 音频 | ES8311 Codec (I2S) + 功放 |
 | 电源 | 锂电池 + ADC 电量检测 |
@@ -103,13 +103,18 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 工具 → 开发板 → ESP32 Arduino → **ESP32S3 Dev Module**
 
+与微雪官方《ESP32-S3-ePaper-1.54 Arduino 工程参数设置》完全一致：
+
 | 设置项 | 值 |
 |--------|-----|
-| Flash Size | **16MB (128Mb)** |
+| Flash Mode | **QIO 80MHz** |
+| Flash Size | **4MB (32Mb)** |
+| Partition Scheme | **Huge APP (3MB No OTA/1MB SPIFFS)** |
 | PSRAM | **OPI PSRAM** |
-| Partition Scheme | **16M Flash (3M APP/9.9MB FATFS)** |
 | USB CDC On Boot | **Enabled** |
 | CPU Frequency | **240MHz (WiFi)** |
+
+> 4MB `Huge APP` 分区是兼容基线：它在微雪 V1（4MB Flash）、V2（8MB Flash）及 16MB Flash 版本上都能正常烧录启动（固件约 1.58MB < 3MB APP，bootloader 仅使用前 4MB）。如果确认手上是 8MB/16MB Flash 且需要更大的 FATFS 分区，可通过下方 `WAVESHARE_FLASH` 切换，或在 Arduino IDE 中改选对应分区方案。
 
 ### 3. 编译上传
 
@@ -118,13 +123,20 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 ### 4. 命令行离线编译（arduino-cli）
 
 ```bash
+# 默认微雪官方 4MB Huge APP 参数；WAVESHARE_FLASH=8|16 可切换更大分区
+/workspace/Epaper-1.54_toolchain/build_firmware.sh
+```
+
+等价的 `arduino-cli` 命令：
+
+```bash
 arduino-cli compile \
-  --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240,FlashMode=opi" \
+  --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=4M,PartitionScheme=huge_app,CPUFreq=240,FlashMode=qio" \
   --build-path ./build \
   .
 ```
 
-已通过 `unshare -n` 完全断网命名空间验证（当前字体外挂版本）：Flash `1575144 / 3145728 B (50%)`，DRAM `99312 / 327680 B (30%)`。
+已通过离线交叉编译验证：Flash `1578052 / 3145728 B (50%)`，DRAM `99320 / 327680 B (30%)`；LVGL 绘制缓冲 80KB（RGB565）分配在 PSRAM，EPD 帧缓冲 5KB 固定内部 DMA 内存。
 
 ---
 
@@ -328,8 +340,9 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 | 全程无界往返（第一页 → 最后一页 → 第一页） | 5KB：40 页正向 + 39 页回翻逐页一致；50MB：**270000 页正向 + 269999 页回翻 + 重开后 269999 页回翻**全部逐页一致，正向 avg `0.207ms`、回翻 avg `0.204ms`，与 5KB 同等毫秒级 |
 | 任意真实字体 × 7 档字号 × 排版开关 | Noto Sans SC / DejaVu Sans Mono / Liberation Serif Bold / Noto Naskh Arabic × 14–32px 7 档 × 优化开/关共 **56 组合 / 2733 页**：每组合从书首全本字节 100% 覆盖、最大实测行宽 190/190、回翻回正 0 不一致 |
 | MP3 / WAV 真实解码 | 真实 22050Hz WAV/MP3 解码 PCM 6616B / 10368B、损坏索引拒绝与原子重建、闹钟循环与有界停止、损坏音频零帧拒绝，全部通过 |
-| ESP32-S3 目标机（240MHz 周期折算） | 903 页 + 7 编码 `failures=0`；检测 avg `0.452ms`；导入 avg `3.771ms`；单页实测 avg `0.014ms`（max `0.079ms`）；硬件配置一致性 23 引脚全通过；导入取消后原文件不变、无临时残留；主循环栈高水位 `1964B` |
-| 固件体积 | Flash `1575144B (50%)` / 3MB，DRAM `99312B (30%)` / 320KB（字体迁出后由 95% 降至 50%） |
+| ESP32-S3 目标机（240MHz 周期折算） | 903 页 + 7 编码 `failures=0`；检测 avg `0.442ms`；导入 avg `3.888ms`；单页实测 avg `0.013ms`（max `0.063ms`）；硬件配置一致性 23 引脚全通过；导入取消后原文件不变、无临时残留；主循环栈高水位 `1756B` |
+| 像素级真机渲染（7 档字号 × 排版开/关，14 组） | 真实 LVGL 8.4 + 真实 TTF + 官方 RGB565→1bpp flush：逐页黑像素最右 `≤194/194`、最下 `≤194/199`、无右侧溢出裁剪、无空行字形缺失、字节 100% 连续还原 |
+| 固件体积 | Flash `1578052B (50%)` / 3MB APP，DRAM `99320B (30%)` / 320KB（字体迁出后由 95% 降至 50%） |
 | 离线编译 | `unshare -n` 断网编译成功，无需下载任何库 |
 
 > **边界说明**：QEMU 精确模拟 Xtensa 指令与 FreeRTOS 调度，但不模拟物理 OPI PSRAM、SDMMC 卡与 240MHz PLL/Flash 等待态；物理量产的 PSRAM/SDMMC 吞吐仍需在真实 ESP32-S3 硬件上最终确认。
@@ -345,7 +358,7 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 | 链路 | 问题 | 修复 |
 |------|------|------|
 | 配置一致性 | 硬件参数散落、`src/codec_board/codec_init.c` 与 `board_cfg.h` 独立定义；存在引脚越界/冲突风险 | 23 个 GPIO 与屏幕/SD/I2C/I2S/ADC 参数集中到 `pins_config.h`；`EPaper_Clock.ino` 加编译期 `static_assert`，QEMU 目标机测试逐项比对 `board_cfg_data` |
-| EPD 显示 | `EPD_SetWindows()` 参数维度与面板扫描方向错位；BUSY 有效电平与超时未真正驱动等待；帧缓冲从 PSRAM 分配可能被 SPI DMA 拒绝 | `EPD_SetWindows(0, Height - 1, Width - 1, 0)`；`EPD_BUSY_ACTIVE_LEVEL` / `EPD_BUSY_TIMEOUT_MS` 接入 `read_busy()`；帧缓冲固定内部 DMA 内存 `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`，LVGL 绘制缓冲按 `EPD_BUFFER_IN_PSRAM` 分配；1bpp flush 按屏宽裁剪末字节 |
+| EPD 显示 | `EPD_SetWindows()` 参数维度与面板扫描方向错位；BUSY 有效电平与超时未真正驱动等待；帧缓冲从 PSRAM 分配可能被 SPI DMA 拒绝 | `EPD_SetWindows(0, Height - 1, Width - 1, 0)`（与微雪官方 `SetWindows(0, Width-1, Height-1, 0)` 在 200×200 等价）；`EPD_BUSY_ACTIVE_LEVEL` / `EPD_BUSY_TIMEOUT_MS` 接入 `read_busy()`；帧缓冲固定内部 DMA 内存 `MALLOC_CAP_INTERNAL \| MALLOC_CAP_DMA \| MALLOC_CAP_8BIT`，LVGL 绘制缓冲按 `EPD_BUFFER_IN_PSRAM` 分配 |
 | 电源与 ADC | 低有效电源轨在 `gpio_config` 后默认低电平，构造期提前上电；ADC 校准失败 `ESP_ERROR_CHECK` 直接 abort；电量正好落在放电表下界时返回 0% | 构造时显式 `POWER_EPD_OFF()` / `POWER_Audio_OFF()` / `VBAT_POWER_ON()`；ADC 初始化与校准失败改为线性估算退化；百分比比较改为 `>=` |
 | SD 生命周期 | 默认 `maxOpenFiles=5` 不足（书籍、章节索引、页索引、字体、上传、音乐、配置可同时打开）；锁屏/关机卸载 FATFS 前未取消后台任务与文件句柄 | `SD_MAX_OPEN_FILES 16`；新增 `enterLockScreen()` / `resumeFromLockScreen()` / `performShutdown()` 按序停止音乐、取消 `TextImport`、关闭 Reader、卸载 `TTFont`、最后 `SD_MMC.end()`；打开书籍前等待同文件后台转码完成 |
 | 任务与栈 | `TextImport::detect()` 64KB 采样缓冲与读写缓冲占用主循环栈；`ChapterManager` 取消等待过短且采样循环无取消点 | 主循环栈 `SET_LOOP_TASK_STACK_SIZE(16 * 1024)`；大缓冲改 PSRAM 优先 + 堆回退；新增 `TextImport::cancelImport()` / `isRunning()` / `currentPath()`，后台索引取消等待 5s 并在采样与 8KB 分片循环插入取消点 |
@@ -357,9 +370,23 @@ ESP32 校验 sfnt 表目录并自动加载 → 正式传输模式 / 主界面
 
 当前沙箱**无物理串口与板卡**（`/dev/ttyUSB*`、`/dev/ttyACM*` 均不存在），因此采用三层可复现验证代替实板上电：
 
-1. **离线固件编译**：`arduino-cli` 交叉编译通过，Flash `1575144B (50%)`，DRAM `99312B (30%)`。
-2. **宿主回归**：8 套 ASan + UBSan 全通过（分页全本、多编码导入、极小分片、7 档字号排版、字体引导、50MB 压力与往返、MP3/WAV 解码、任意真实字体 × 7 档字号）。
+1. **离线固件编译**：`arduino-cli` 交叉编译通过，Flash `1578052B (50%)` / 3MB APP，DRAM `99320B (30%)`。
+2. **宿主回归**：9 套 ASan + UBSan 全通过（分页全本、多编码导入、极小分片、7 档字号排版、字体引导、50MB 压力与往返、MP3/WAV 解码、任意真实字体 × 7 档字号、**真机像素级渲染与 flush**）。
 3. **QEMU ESP32-S3 目标机**：真实 Xtensa LX7 + FreeRTOS + LVGL 8.4 + 真实字库，`HWCFG board_cfg=PASS pins=23`、`CANCEL running=1 wait=6ms temp_clean=PASS`、`STACK hwm=1964`、`S3TEST RESULT=PASS`，7 种编码逐页实测 `maxW=190/190 recon=PASS`。
+
+### 微雪真机核对与「显示/换行/截断」根因修复
+
+对照微雪官方文档、原理图（`ESP32-S3-PICO-1-N8R8`）、官方 `09_LVGL_V8_Test` 示例与 `Tools Configuration.png` 逐项核对，确认 `pins_config.h` 的全部 23 个 GPIO（EPD 8/9/10/11/12/13 + PWR 6、SD 39/41/40、I2C 47/48、I2S 14/15/16/38/45、PA 42/46、BAT ADC 4、BAT Control 17、PWR/BOOT 18/0）与真实硬件一致，BUSY 高有效、EPD_PWR 低有效、PA_EN 低有效、电池 200k/200k 分压比 2.0 也全部吻合。
+
+在此基础上修复了三类会导致**真机显示异常**的根因：
+
+| 根因 | 现象 | 修复 |
+|------|------|------|
+| `TTFont::readGlyphData()` 读取 `glyf` 轮廓后**漏回填 `len`** | `buildOutline()` 永远认为字形长度为 0，所有字形 `box_w=box_h=0`，LVGL 不绘制任何笔画；因 `adv_w`（来自 `hmtx`）仍正确，仅测 `lv_txt_get_width` 的回归全部通过，真机却白屏/内容看似丢失 | 回填 `len = (uint16_t)glen`，并新增**真实 LVGL 绘制 + 1bpp flush 的像素级回归**（7 档字号 × 排版开/关共 14 组，逐页检查黑像素边界与页间连续性） |
+| LVGL 色深与官方示例不一致 | 固件 `LV_COLOR_DEPTH=1`，官方 `09_LVGL_V8_Test` 与宿主回归均为 `16`（RGB565）；1bpp 与 16bpp 绘制路径不同，导致测试与真机结果不一致 | 固件统一 `LV_COLOR_DEPTH 16`，`lvgl_port.cpp` flush 按官方阈值 `< 0x7FFF` 判黑转换为 1bpp 帧缓冲（MSB first），并按 `area` 做边界裁剪 |
+| 工程 Flash/分区参数与微雪不匹配 | 原按 `FlashSize=16M` + `app3M_fat9M_16MB` + `FlashMode=opi` 编译，而官方参数为 `QIO 80MHz` / `4MB` / `Huge APP (3MB No OTA/1MB SPIFFS)` / `OPI PSRAM`；在 4MB/8MB 板上无法正常烧录启动 | 默认切换为官方 4MB Huge APP 参数（全容量兼容），构建脚本支持 `WAVESHARE_FLASH=8\|16` 一键切换 |
+
+像素级回归覆盖全部 7 档字号与排版开关，逐页验证真实绘制的最右黑像素 `≤194/194`、最下 `≤194/199`、非空行必有笔画、无右侧溢出裁剪、页间文本 100% 连续还原。
 
 ### 需在真实硬件上最终确认的项目
 

@@ -404,7 +404,9 @@ bool TTFont::readGlyphData(uint16_t gid, uint8_t* dst, uint16_t& len) const {
     uint32_t glen = off[1] - off[0];
     if (glen == 0) return true;   // 空字形
     if (glen > MAX_GLYPH_BYTES) return false;
-    return readAt(glyf->offset + off[0], dst, glen);
+    if (!readAt(glyf->offset + off[0], dst, glen)) return false;
+    len = (uint16_t)glen;   // 必须回填实际字形字节数，否则 buildOutline 会把所有字形当成空字形
+    return true;
 }
 
 bool TTFont::parseSimpleGlyph(const uint8_t* data, uint16_t len, int16_t contours) {
