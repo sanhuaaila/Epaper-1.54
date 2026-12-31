@@ -2,7 +2,7 @@
 
 > 当前版本：**v1.0.1**（启动串口打印 `[FW] EPaper Clock v1.0.1`，与 GitHub Release 一致）
 
-基于 ESP32-S3 + 墨水屏的便携式电子书阅读器。阅读引擎采用 **LVGL 真实字体逐字实测分页**，保证内容 **不裁剪、不丢失、不溢出、页间完整连续**，并实现标点避头尾与精确两端对齐；配合 **O(1) 有界流式 I/O** 与定长章节索引，打开、翻页、跳章耗时与文件大小无关，恒定毫秒级。**中文字体不再编译进固件，而是以通用标准 TrueType 字体（`.ttf`/`.otf`/`.ttc`）存放于 SD 卡**，仅常驻有界 cmap/度量缓存与位图环形缓冲，字形轮廓按需流式读取，单文件支持 7 档字号（14–32px）自由切换。首次启动提供全英文 WiFi 配网与字体上传引导。手机传书仅发送原始文件，编码检测与转码全部在设备端后台流式完成。**全部第三方库已离线内置，下载即编译，无需再安装任何库。**
+基于 ESP32-S3 + 墨水屏的便携式电子书阅读器。阅读引擎采用 **LVGL 真实字体逐字实测分页**，保证内容 **不裁剪、不丢失、不溢出、页间完整连续**，并实现标点避头尾与精确两端对齐；配合 **O(1) 有界流式 I/O** 与定长章节索引，打开、翻页、跳章耗时与文件大小无关，恒定毫秒级。**中文字体不再编译进固件，而是以通用标准 TrueType 字体（`.ttf`/`.otf`/`.ttc`）存放于 SD 卡**，仅常驻有界 cmap/度量缓存与位图环形缓冲，字形轮廓按需流式读取，单文件支持 7 档字号（14–32px）自由切换。首次启动提供全英文 WiFi 配网与字体上传引导（字体外置与引导思路借鉴自 OnePage Reader，详见[「借鉴与致谢」](#借鉴与致谢)）。手机传书仅发送原始文件，编码检测与转码全部在设备端后台流式完成。**全部第三方库已离线内置，下载即编译，无需再安装任何库。**
 
 ---
 
@@ -24,6 +24,7 @@
 - [NTP 时间同步](#ntp-时间同步)
 - [SD 卡目录结构](#sd-卡目录结构)
 - [开源许可](#开源许可)
+- [借鉴与致谢](#借鉴与致谢)
 - [免责声明](#免责声明)
 - [版本记录](#版本记录)
 - [贡献指南](#贡献指南)
@@ -529,6 +530,33 @@ SD 卡根目录/
 
 ---
 
+## 借鉴与致谢
+
+### 借鉴来源：OnePage Reader（及其上游 CrossPoint Reader）
+
+本项目在**架构思路与部分工程机制**上借鉴了 [OnePage Reader](https://github.com/MoveCall/onepage-reader) 及其固件仓库 [crosspoint-onepage](https://github.com/MoveCall/crosspoint-onepage)；其上游为 [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)。相关固件以 **MIT License** 发布，版权归 **Dave Allie（CrossPoint Reader，2025）** 与 **MoveCall（OnePage，2026）** 所有，许可原文见 [firmware/LICENSE](https://github.com/MoveCall/onepage-reader/blob/main/firmware/LICENSE)。
+
+本项目**未包含上述仓库的任何源码文件**，下列借鉴均为设计思路/机制参考，具体实现是基于 Arduino for ESP32-S3 + LVGL 8.4 独立编写的：
+
+| 借鉴点 | OnePage 中的对应实现 | 本项目的实现与差异 |
+|--------|----------------------|--------------------|
+| **字体外置到 SD 卡、不编译进固件** | `SdCardFontSystem` / `CjkUiFontSystem` / `FontInstaller`：SD 卡字体注册、发现、选择与按需字形加载 | `TTFont` 直接流式解析标准 `.ttf/.otf/.ttc` 的 `cmap/hmtx/loca/glyf` 轮廓并实时光栅化接入 LVGL；**不使用** OnePage 的 `.cpfont` 私有预栅格化格式与 `cpfont` 在线子集化工具 |
+| **首次启动英文 WiFi 配网 + 字体上传引导** | `CrossPointWebServer`、`network/html/FontsPage.html`、`WifiSelectionActivity` 的 AP 配网与网页字体管理流程 | `provisioning_html.h` / `upload_html.h` 与 `AppUI.cpp` 的首次英文配网页、强制 TTF 上传页；上传后校验 sfnt 表目录并扫描 `/fonts/` |
+| **网页文件上传的路径穿越/魔数校验、缓冲写入与失败清理** | `FontInstaller::isValidCpfontFilename()`、`validateCpfontFile()` 与 `CrossPointWebServer` 上传状态机 | `AppUI.cpp` 文件名与 `sfnt` 合法性校验、`.tmp` 原子替换、失败清理；传输通道改为 **RAW 二进制直传**（非 multipart），32KB PSRAM 写缓冲 + 40MHz 1-bit SDMMC |
+| **按字体真实字宽逐字测量换行，而非按字符数估算** | `TxtReaderActivity` 使用 `getTextAdvanceX()` 逐字实测并回退断行 | `Reader.cpp` 使用 LVGL `lv_txt_get_width()` 逐字实测，另实现标点避头尾、精确两端对齐、页起点字节索引与页间连续性重建 |
+| **阅读进度 `.tmp` 写入后替换的原子保存，防止断电半写** | `activities/reader/ProgressFile.h` 的 `progress.bin.tmp` → `progress.bin` 替换 | `Reader.cpp` 采用 12B 定长记录（magic/offset/checksum）+ `progress.tmp` 原子替换 |
+| **后台任务分片处理、取消与资源有序释放的工程思路** | 阅读器 / Web 服务的任务生命周期与资源清理机制 | `TextImport` / `ChapterManager` 使用独立 File 句柄、分片处理、有界取消与原子提交；取消超时直接重启以保护 SD 卡 |
+
+**独立实现、未借鉴 OnePage 的部分**：多编码检测与后台转码（`TextImport` + 由 Python 标准编解码器离线生成的 `text_encoding_tables.h`）、章节指纹与定长索引（`ChapterManager`）、LVGL 16bpp→1bpp flush 与全刷/局刷、电源与按键调度、电池 ADC 采样、ES8311 音频与 MP3/WAV 播放、闹钟与 NTP 同步、微雪硬件引脚集中配置（`pins_config.h`）。
+
+> 商标与非固件资料说明：**OnePage** 名称与 Logo 为 MoveCall 保留商标，本项目不使用其名称、Logo 或硬件/3D 设计文件。OnePage 仓库的硬件文档与原理图采用 CC-BY-SA-4.0（电子设计可能附加 CERN-OHL-S），3D 外壳为 MakerWorld 专有许可；本项目未复制这些资料。
+
+### 其他开源组件与致谢
+
+内置第三方组件及其许可见[「第三方组件许可」](#第三方组件许可)：LVGL 8.4（MIT）、ArduinoJson（MIT）、minimp3（CC0 1.0）、esp_codec_dev（Apache 2.0）、codec_board（Espressif Modified MIT）、Noto Sans SC（SIL OFL 1.1）。同时感谢 Espressif ESP32 Arduino Core / ESP-IDF 与微雪电子（Waveshare）提供的硬件资料与官方参考示例。
+
+---
+
 ## 免责声明
 
 **使用本项目即表示你已阅读、理解并同意以下所有条款。**
@@ -578,6 +606,7 @@ SD 卡根目录/
   - 后台文本导入与章节索引取消超时直接 `esp_restart()` 保护 SD 卡，不再继续卸载 FATFS
   - 致命硬件故障（SD 挂载 / 锁屏恢复失败）进入英文错误页并停机，长按 BOOT 显式重启
 - **启动串口输出 fw 版本与实测 Flash / PSRAM 容量**（`APP_VERSION` 定义在 `user_config.h`）
+- **新增「借鉴与致谢」章节与 `LICENSE` 归因说明**：逐条列明借鉴自 OnePage Reader / CrossPoint Reader（MIT）的设计思路与实现差异
 - 完整回归：固件编译、宿主 9 套（含 56 字体×字号组合与真机像素级渲染）、QEMU ESP32-S3 目标机全部通过
 
 ### v1.0.0

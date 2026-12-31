@@ -19,3 +19,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## Attribution / 借鉴说明
+
+本项目的架构思路与部分工程机制参考了 OnePage Reader
+(https://github.com/MoveCall/onepage-reader) 及其上游 CrossPoint Reader
+(https://github.com/crosspoint-reader/crosspoint-reader)，其固件源码以 MIT License 发布：
+
+  Copyright (c) 2025 Dave Allie (CrossPoint Reader — original project)
+  Copyright (c) 2026 MoveCall (OnePage — ESP32-C61 port)
+
+本项目未包含上述项目的源码文件；具体借鉴范围与差异见 README.md 的「借鉴与致谢」章节。
